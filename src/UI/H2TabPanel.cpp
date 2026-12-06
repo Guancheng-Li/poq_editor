@@ -1,7 +1,10 @@
 ﻿// H2 Tab —— ImGui 与确认弹窗。
 
 #include <string>
+
 #include "imgui.h"
+
+#include "UI/ApiH2.h"
 #include "UI/App.h"
 #include "UI/H2TabLogic.h"
 

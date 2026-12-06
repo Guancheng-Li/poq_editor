@@ -7,28 +7,11 @@
 #include <map>
 #include <string>
 #include <vector>
+
 #include "UI/UiText.h"  // MessageBoxMsg
 
 namespace poq {
-// ---------------------------------------------------------------------------
-// 打开时创建的备份登记: 退出时判定"这个文件打开后有没有被改过", 没改过就删掉它的备份,
-// 避免反复打开堆一堆没用的 .bak; 改过的备份保留(那种是有用的)。
-// 判定分两级(为了快):
-//   1) 先比"大小 + 修改时间"(打开备份时记下的) —— 没变就说明没动过, 直接删, 不读文件
-//      (NTFS 的修改时间是 100ns 精度, 同尺寸改写也必然改动它)
-//   2) 变了才把两边算 MD5 做最终判定(改过但内容恰好一样的情况, 比如游戏重存了同内容)
-// ---------------------------------------------------------------------------
-struct OpenBackup {
-  std::wstring src;    // 原文件
-  std::wstring bak;    // 打开时生成的备份
-  uint64_t size = 0;   // 备份时原文件的大小
-  uint64_t mtime = 0;  // 备份时原文件的修改时间(FILETIME 原值)
-};
-
-// ---- 共享全局(定义在 UiText.cpp) ----
-extern std::vector<OpenBackup> g_open_backups;
-extern bool g_exit_asked;        // 本次关闭是否已经问过
-extern bool g_exit_ask_pending;  // 主循环需要弹出"退出前是否清理备份"的询问
+// 定义在 UiText.cpp。
 extern std::vector<MessageBoxMsg> g_msgbox_queue;
 
 // 角色字段控件状态(当前选中角色一份;切换角色时从内存重填)。

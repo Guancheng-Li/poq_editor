@@ -1,247 +1,266 @@
-// GmCmd —— 屏幕输出捕获(steam 扫串 / 1.30 重组 / objlist)。
-#include <windows.h>
+// Request-scoped scan fallback. No output hook or chronology is inferred from addresses.
 #include <algorithm>
-#include <cctype>
 #include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <filesystem>
 #include <map>
-#include <optional>
-#include <regex>
 #include <set>
 #include <stdexcept>
 #include <utility>
+
+#include "Core/GmCmdCapturePolicy.h"
 #include "Core/GmCmdInternal.h"
 
 namespace poq::gm_cmd::detail {
+namespace {
 
-// ---------------------------------------------------------------------------
-// 屏幕输出捕获(steam 连续 GBK 串)
-// ---------------------------------------------------------------------------
-struct StrHit {
-  uintptr_t addr = 0;
-  std::string text;
+struct ScanResult {
+  std::vector<OutputHit> hits;
+  OutputSnapshot snapshot;
 };
 
-// 全内存扫描所有包含 kw(GBK 字节)的 NUL 结尾 GBK 字符串(对齐 scan_gbk_strings)。
-std::vector<StrHit> scan_gbk_strings(ProcessMemory& mem, const std::string& kw) {
-  std::vector<StrHit> out;
-  for (const auto& r : mem.enumerate_regions()) {
-    std::vector<unsigned char> data;
-    try {
-      data = mem.read(r.base, static_cast<int>(std::min<size_t>(r.size, 0x4000000)));
-    } catch (...) {
-      continue;
-    }
-    size_t off = 0;
-    while (true) {
-      size_t i = find_bytes(data, kw, off);
-      if (i == std::string::npos) break;
-      // 对齐 python:rfind 窗口 [max(0,i-0x2000), i),未找到 -> s=0(从 region 头起)
-      size_t win = (i > 0x2000) ? (i - 0x2000) : 0;
-      size_t nul = r_find_nul(data, win, i);
-      size_t s = (nul == win - 1) ? 0 : nul + 1;
-      size_t j = find_nul_from(data, i);
-      std::string text = gbk_to_utf8(reinterpret_cast<const char*>(data.data()) + s, j - s);
-      if (!text.empty()) out.push_back({r.base + s, text});
-      off = i + 1;
-    }
+// Read bounded chunks with overlap, accepting only fully terminated strings whose
+// beginning is known. Baseline and result scans use identical coverage and filters.
+ScanResult scan_output(Ctx& ctx, const std::string& kind) {
+  constexpr size_t kChunkBytes = 1024 * 1024;
+  constexpr size_t kOverlapBytes = 16 * 1024;
+  constexpr size_t kMaxBytes = 512 * 1024 * 1024;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(750);
+  const std::string marker = utf8_to_gbk(kind == "look" ? kMarkObjs : kMarkExits);
+  ScanResult result;
+  size_t scanned_bytes = 0;
+  const auto regions = ctx.mem.enumerate_regions();
+  if (regions.empty()) {
+    throw std::runtime_error("GM output scan: no readable regions");
   }
-  return out;
-}
-
-// look 统计的"完整"判定(对齐 _look_stats[0]):对象头含 (N) 且其后对象行数 >= N。
-bool look_stats_complete(const std::string& text) {
-  std::smatch m;
-  if (!std::regex_search(text, m, re_look_count())) return false;
-  int want = std::stoi(m[1].str());
-  std::string tail = text.substr(m.position(0) + m.length(0));
-  int got = 0;
-  for (const auto& line : split_lines(tail)) {
-    std::string s = trim(line);
-    if (!s.empty() && std::regex_match(s, re_look_obj())) ++got;
-  }
-  return got >= want && want > 0;
-}
-
-// ---------------------------------------------------------------------------
-// 1.30 屏幕输出重组(散行 -> 完整块,对齐 capture_130_text)
-// ---------------------------------------------------------------------------
-struct Class130 {
-  std::string kind;  // scene / exhead / objhead / exit / obj / sep / junk
-  std::string text;
-  int count = 0;
-};
-
-Class130 classify130(const std::string& line) {
-  std::string s = trim(line);
-  std::smatch m;
-  if (std::regex_match(s, m, re_scene())) return {"scene", s, 0};
-  if (std::regex_search(s, m, re_obj_head()) && s.find("%d") == std::string::npos)
-    return {"objhead", s, std::stoi(m[1].str())};
-  if (s.find("这里的出口有") != std::string::npos) return {"exhead", s, 0};
-  if (s.find("这里的人和物品有") != std::string::npos) return {"junk", s, 0};
-  if (std::regex_match(s, m, re_exit())) return {"exit", s, 0};
-  if (std::regex_match(s, m, re_obj()) && s.find("out :") == std::string::npos &&
-      s.find("场景") == std::string::npos && s.find("%s") == std::string::npos &&
-      s.find("%d") == std::string::npos && s.find("/ROOM") == std::string::npos)
-    return {"obj", s, 0};
-  if (s.find("--------") != std::string::npos) return {"sep", s, 0};
-  return {"junk", s, 0};
-}
-
-// 归一化出口行:去掉尾部 " <N>" 元数据,避免同出口重复。
-std::string normalize_exit(const std::string& val) {
-  std::string t = trim(val);
-  std::smatch m;
-  if (std::regex_match(t, m, re_exit()))
-    return m[1].str() + " : " + m[2].str() + "<" + m[3].str() + ">";
-  return val;
-}
-
-// 所有含 kb 的 region 内全部 NUL 结尾短行(addr, text),按地址升序(对齐 _gather_130_region_lines)。
-std::vector<std::pair<uintptr_t, std::string>> gather130_lines(ProcessMemory& mem,
-                                                               const std::string& kb) {
-  std::vector<std::pair<uintptr_t, std::string>> out;
-  for (const auto& r : mem.enumerate_regions()) {
-    std::vector<unsigned char> data;
-    try {
-      data = mem.read(r.base, static_cast<int>(std::min<size_t>(r.size, 0x4000000)));
-    } catch (...) {
-      continue;
-    }
-    if (find_bytes(data, kb, 0) == std::string::npos) continue;
-    size_t i = 0;
-    while (i < data.size()) {
-      size_t j = find_nul_from(data, i);
-      size_t seg_len = j - i;
-      if (seg_len >= 3) {
-        std::string t = gbk_to_utf8(reinterpret_cast<const char*>(data.data()) + i, seg_len);
-        if (t.size() >= 2 && t.size() <= 150) out.push_back({r.base + i, t});
+  for (const auto& region : regions) {
+    for (size_t offset = 0; offset < region.size; offset += kChunkBytes) {
+      if (scanned_bytes >= kMaxBytes || std::chrono::steady_clock::now() >= deadline) {
+        result.snapshot.truncated = true;
+        return result;
       }
-      i = j + 1;
-    }
-  }
-  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-  return out;
-}
-
-std::optional<std::string> capture130_text(Ctx& ctx, bool want_objs, double timeout_sec) {
-  std::string mark = want_objs ? "这里的人和物品有" : "这里的出口有";
-  std::string kb = utf8_to_gbk(mark);
-  auto deadline = std::chrono::steady_clock::now() +
-                  std::chrono::milliseconds(static_cast<int>(timeout_sec * 1000.0));
-  while (std::chrono::steady_clock::now() < deadline) {
-    auto lines = gather130_lines(ctx.mem, kb);
-    const char* head_kind = want_objs ? "objhead" : "exhead";
-    std::vector<std::pair<uintptr_t, std::string>> heads;
-    for (const auto& [a, t] : lines)
-      if (classify130(t).kind == head_kind) heads.push_back({a, t});
-    if (heads.empty()) {
-      ::Sleep(300);
-      continue;
-    }
-    // 地址最大的 head = 最近一次写入的块
-    uintptr_t head_addr = heads.back().first;
-    std::string scene;
-    bool scene_set = false;
-    std::vector<std::string> exits, objs;
-    std::set<std::string> seen_e, seen_o;
-    int objcount = 0;
-    bool have_count = false;
-    for (const auto& [a, t] : lines) {
-      if (std::llabs(static_cast<long long>(a) - static_cast<long long>(head_addr)) >= 0x8000)
+      const size_t length = std::min(kChunkBytes + kOverlapBytes, region.size - offset);
+      std::vector<unsigned char> bytes;
+      try {
+        bytes = ctx.mem.read(region.base + offset, static_cast<int>(length));
+      } catch (...) {
+        result.snapshot.unreadable.emplace_back(region.base + offset,
+                                                region.base + offset + length);
         continue;
-      Class130 c = classify130(t);
-      if (c.kind == "scene") {
-        if (!scene_set) {
-          scene = c.text;
-          scene_set = true;
+      }
+      scanned_bytes += length;
+      size_t start = offset == 0 ? 0 : find_nul_from(bytes, 0) + 1;
+      size_t visited_strings = 0;
+      while (start < bytes.size() && start < kChunkBytes) {
+        if (++visited_strings % 4096 == 0 && std::chrono::steady_clock::now() >= deadline) {
+          result.snapshot.truncated = true;
+          return result;
         }
-      } else if (c.kind == "objhead") {
-        if (!have_count) {
-          objcount = c.count;
-          have_count = true;
+        const size_t end = find_nul_from(bytes, start);
+        if (end == bytes.size()) {
+          break;
         }
-      } else if (c.kind == "exit") {
-        std::string core = normalize_exit(c.text);
-        if (seen_e.insert(core).second) exits.push_back(core);
-      } else if (c.kind == "obj") {
-        if (seen_o.insert(c.text).second) objs.push_back(c.text);
+        const size_t text_length = end - start;
+        if (text_length >= 3 && text_length <= kOverlapBytes) {
+          const std::string raw(reinterpret_cast<const char*>(bytes.data() + start), text_length);
+          bool relevant = false;
+          if (kind == "objlist") {
+            relevant = raw.find(kObjIdPrefix) != std::string::npos;
+          } else if (ctx.ver->is_steam) {
+            relevant = raw.find(marker) != std::string::npos;
+          } else {
+            // Include scene, head and entry lines everywhere before dispatch: an old
+            // entry in a region without the old head must still be rejected later.
+            relevant = raw.find('(') != std::string::npos || raw.find(':') != std::string::npos ||
+                       raw.find(marker) != std::string::npos;
+          }
+          if (relevant) {
+            std::string text = gbk_to_utf8(raw.data(), raw.size());
+            if (!text.empty()) {
+              const uintptr_t address = region.base + offset + start;
+              result.snapshot.existing.emplace(address, text);
+              result.hits.push_back({address, std::move(text), region.base});
+            }
+          }
+        }
+        start = end + 1;
       }
     }
-    if (want_objs) {
-      if (scene_set && have_count && static_cast<int>(objs.size()) >= objcount) {
-        std::string out = scene + "\n--------\n这里的出口有: ";
-        for (const auto& e : exits) out += "\n" + e;
-        out += "\n这里的人和物品有: (" + std::to_string(objcount) + ")";
-        for (int i = 0; i < objcount && i < static_cast<int>(objs.size()); ++i)
-          out += "\n" + objs[static_cast<size_t>(i)];
-        return out;
-      }
-    } else {
-      if (scene_set && !exits.empty()) {
-        std::string out = scene + "\n--------\n这里的出口有: ";
-        for (const auto& e : exits) out += "\n" + e;
-        return out;
-      }
-    }
-    ::Sleep(300);
   }
-  return std::nullopt;
+  return result;
 }
 
-// objlist:直调后全内存扫条目行,按 ID 排序输出(对齐 gm_tab 的 build_objdb 用法)。
-std::string capture_obj_list(Ctx& ctx) {
-  silent_prepare(ctx);
-  DispatchResult res = send_command(ctx, "objlist", "");
-  if (res.value != 1) return "";
-  ::Sleep(800);
-  struct ObjEntry {
-    std::string name, alias, path;
-    int64_t id = 0;
+CaptureResult partial(std::string text, const std::string& reason) {
+  return {CaptureStatus::Partial, std::move(text), "GM output is partial: " + reason};
+}
+
+CaptureResult assemble130(const std::vector<OutputHit>& fresh, bool want_objects) {
+  std::vector<OutputHit> heads;
+  for (const auto& hit : fresh) {
+    if (want_objects ? std::regex_search(hit.text, re_obj_head())
+                     : hit.text.find(kMarkExits) != std::string::npos) {
+      heads.push_back(hit);
+    }
+  }
+  if (heads.size() != 1) {
+    return partial({}, "missing or ambiguous fresh 1.30 header");
+  }
+  const auto& head = heads.front();
+  std::set<std::string> scenes, exits, objects;
+  for (const auto& hit : fresh) {
+    const uintptr_t distance =
+        hit.address > head.address ? hit.address - head.address : head.address - hit.address;
+    if (hit.region != head.region || distance >= 0x8000) {
+      continue;
+    }
+    const std::string line = trim(hit.text);
+    std::smatch match;
+    if (std::regex_match(line, re_scene())) {
+      scenes.insert(line);
+    } else if (std::regex_match(line, match, re_exit())) {
+      exits.insert(match[1].str() + " : " + match[2].str() + "<" + match[3].str() + ">");
+    } else if (std::regex_match(line, re_obj()) && line.find('%') == std::string::npos &&
+               line.find("/ROOM") == std::string::npos && line.find("out :") == std::string::npos &&
+               line.find(kMarkObjs) == std::string::npos) {
+      objects.insert(line);
+    }
+  }
+  std::string text = scenes.size() == 1 ? *scenes.begin() + "\n--------\n" : "";
+  text += std::string(kMarkExits) + ":";
+  for (const auto& exit : exits) {
+    text += "\n" + exit;
+  }
+  if (want_objects) {
+    text += "\n" + trim(head.text);
+    for (const auto& object : objects) {
+      text += "\n" + object;
+    }
+    std::smatch match;
+    if (!std::regex_search(head.text, match, re_obj_head())) {
+      return partial(std::move(text), "missing object count");
+    }
+    const auto expected = std::stoull(match[1].str());
+    if (scenes.size() != 1 ||
+        !output_count_complete(static_cast<size_t>(expected), objects.size())) {
+      return partial(std::move(text), "fresh scene/object count mismatch; old lines excluded");
+    }
+  } else if (scenes.size() != 1 || exits.empty()) {
+    return partial(std::move(text), "missing fresh scene or exits; old lines excluded");
+  }
+  return {CaptureStatus::Complete, std::move(text), {}};
+}
+
+CaptureResult assemble_objlist(const std::vector<OutputHit>& fresh) {
+  std::map<std::string, std::string> entries;
+  for (const auto& hit : fresh) {
+    for (auto entry = std::sregex_iterator(hit.text.begin(), hit.text.end(), re_obj_entry());
+         entry != std::sregex_iterator(); ++entry) {
+      const auto& match = *entry;
+      const auto inserted = entries.emplace(match[4].str(), match.str());
+      if (!inserted.second && inserted.first->second != match.str()) {
+        return partial({}, "conflicting fresh objlist entries");
+      }
+    }
+  }
+  std::string text = "物体个数 : " + std::to_string(entries.size());
+  for (const auto& entry : entries) {
+    text += "\n\t" + entry.second;
+  }
+  // There is no verified total/end marker for this command. Never promote a subset
+  // of changed entries to a complete object database, even when dispatch returned 1.
+  return partial(std::move(text), "objlist has no verified completion marker or total");
+}
+
+}  // namespace
+
+bool look_stats_complete(const std::string& text) {
+  std::smatch match;
+  if (!std::regex_search(text, match, re_look_count())) {
+    return false;
+  }
+  const auto expected = std::stoull(match[1].str());
+  const std::string tail = text.substr(static_cast<size_t>(match.position() + match.length()));
+  size_t observed = 0;
+  for (const auto& line : split_lines(tail)) {
+    if (std::regex_match(trim(line), re_look_obj())) {
+      ++observed;
+    }
+  }
+  return output_count_complete(static_cast<size_t>(expected), observed);
+}
+
+CaptureResult capture_fresh_output(Ctx& ctx, const std::string& kind) {
+  const ScanResult before = scan_output(ctx, kind);
+  if (before.snapshot.truncated) {
+    return partial({}, "baseline exceeded scan budget; command was not dispatched");
+  }
+  const DispatchResult dispatch = send_command(ctx, kind, "");
+  const auto dispatched = [](CaptureResult result) {
+    result.dispatched = true;
+    return result;
   };
-  std::map<int64_t, ObjEntry> entries;
-  for (const auto& hit : scan_gbk_strings(ctx.mem, kObjIdPrefix)) {
-    auto begin = std::sregex_iterator(hit.text.begin(), hit.text.end(), re_obj_entry());
-    for (auto it = begin; it != std::sregex_iterator(); ++it) {
-      const std::smatch& m = *it;
-      std::string name = trim(m[1].str());
-      std::string alias = trim(m[2].str());
-      std::string path = trim(m[3].str());
-      int64_t oid = std::stoll(m[4].str());
-      if (name.empty() || alias.empty()) continue;
-      entries[oid] = {name, alias, path, oid};
+  if (dispatch.process_gone || dispatch.failed) {
+    return dispatched({CaptureStatus::DispatchFailed, {}, "GM dispatch failed or target exited"});
+  }
+  if (dispatch.timed_out) {
+    return dispatched(
+        {CaptureStatus::TimedOut, {}, "GM dispatch timed out; remote buffer retained"});
+  }
+  if (dispatch.value != 1) {
+    return dispatched({CaptureStatus::Rejected,
+                       {},
+                       "GM command rejected, return=" + std::to_string(dispatch.value)});
+  }
+  const ScanResult after = scan_output(ctx, kind);
+  std::vector<OutputHit> fresh;
+  for (const auto& hit : after.hits) {
+    if (before.snapshot.is_fresh(hit)) {
+      fresh.push_back(hit);
     }
   }
-  if (entries.empty()) return "";
-  std::string out = "物体个数 : " + std::to_string(entries.size());
-  for (const auto& kv : entries)
-    out += "\n\t" + kv.second.name + "(" + kv.second.alias + ") : " + kv.second.path + "(" +
-           std::to_string(kv.second.id) + ")";
-  return out;
+  bool lost_coverage = false;
+  for (const auto& range : after.snapshot.unreadable) {
+    if (std::find(before.snapshot.unreadable.begin(), before.snapshot.unreadable.end(), range) ==
+        before.snapshot.unreadable.end()) {
+      lost_coverage = true;
+    }
+  }
+  if (after.snapshot.truncated || lost_coverage) {
+    return dispatched(partial({}, "result scan incomplete; no complete result can be established"));
+  }
+  if (fresh.empty()) {
+    return dispatched(
+        {CaptureStatus::NoFreshOutput,
+         {},
+         "GM produced no observable fresh output (unchanged reused text is unprovable)"});
+  }
+  if (kind == "objlist") {
+    return dispatched(assemble_objlist(fresh));
+  }
+  if (!ctx.ver->is_steam) {
+    return dispatched(assemble130(fresh, kind == "look"));
+  }
+  // Distinct copies may be produced during formatting. Identical copies are harmless;
+  // different candidates are ambiguous and cannot be ranked by address or length.
+  std::set<std::string> candidates;
+  for (const auto& hit : fresh) {
+    candidates.insert(hit.text);
+  }
+  if (candidates.size() != 1) {
+    return dispatched(partial({}, "multiple different fresh output blocks"));
+  }
+  std::string text = *candidates.begin();
+  if (kind == "look" && !look_stats_complete(text)) {
+    return dispatched(partial(std::move(text), "fresh object count mismatch"));
+  }
+  if (kind == "dir") {
+    const auto lines = split_lines(text);
+    const bool has_exit = std::any_of(lines.begin(), lines.end(), [](const std::string& line) {
+      return std::regex_match(trim(line), re_exit());
+    });
+    if (!has_exit) {
+      return dispatched(partial(std::move(text), "fresh exit block has no verified exit line"));
+    }
+  }
+  return dispatched({CaptureStatus::Complete, std::move(text), {}});
 }
 
-// 通用捕获路径(对齐 capture_cmd_text,steam 扫连续串)。
-std::string capture_steam_text(Ctx& ctx, bool is_look) {
-  std::string kw = is_look ? kMarkObjs : kMarkExits;
-  std::string kw_gbk = utf8_to_gbk(kw);
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
-  std::string best;
-  while (std::chrono::steady_clock::now() < deadline) {
-    for (const auto& hit : scan_gbk_strings(ctx.mem, kw_gbk)) {
-      if (is_look) {
-        if (hit.text.size() > best.size()) best = hit.text;
-        if (look_stats_complete(hit.text)) return hit.text;
-      } else {
-        return hit.text;  // dir 无校验:取第一个命中
-      }
-    }
-    ::Sleep(300);
-  }
-  return best;  // look 兜底:最长命中(可能为空)
-}
 }  // namespace poq::gm_cmd::detail

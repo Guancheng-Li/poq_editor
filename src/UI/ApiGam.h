@@ -11,8 +11,7 @@ namespace poq {
 struct App;
 
 // ---- TabGam.cpp: GAM 存档修改 ----
-std::wstring timestamped_bak_path(const std::wstring& path);
-std::string gam_load_prefs();
+// (备份命名统一在 Core/FileBackup.h, 本 Tab 不再导出自己的路径拼接函数)
 void render_gam_tab(App& app);
 
 }  // namespace poq

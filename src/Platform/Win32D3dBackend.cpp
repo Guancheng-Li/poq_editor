@@ -2,10 +2,10 @@
 
 #include <d3d11.h>
 #include <tchar.h>
+
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
-#include "UI/AppCommon.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam,
                                                              LPARAM lParam);
@@ -21,6 +21,7 @@ bool g_swap_chain_occluded = false;
 UINT g_resize_width = 0;
 UINT g_resize_height = 0;
 ID3D11RenderTargetView* g_main_render_target_view = nullptr;
+CloseDecision g_close_decision = nullptr;
 
 }  // namespace
 
@@ -107,6 +108,10 @@ void cleanup_render_target() {
   }
 }
 
+void set_close_decision(CloseDecision close_decision) {
+  g_close_decision = close_decision;
+}
+
 LRESULT wnd_proc(HWND hwnd, UINT msg, WPARAM w_param, LPARAM l_param) {
   if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, w_param, l_param)) return true;
   switch (msg) {
@@ -119,9 +124,7 @@ LRESULT wnd_proc(HWND hwnd, UINT msg, WPARAM w_param, LPARAM l_param) {
       if ((w_param & 0xfff0) == SC_KEYMENU) return 0;
       break;
     case WM_CLOSE:
-      if (!poq::g_open_backups.empty() && !poq::g_exit_asked) {
-        poq::g_exit_asked = true;
-        poq::g_exit_ask_pending = true;
+      if (g_close_decision != nullptr && !g_close_decision()) {
         return 0;
       }
       break;
@@ -142,9 +145,8 @@ ImFont* load_chinese_font(float dpi_scale, bool bold) {
   const ImWchar* ranges = io.Fonts->GetGlyphRangesChineseFull();
   const float size = 16.0f * dpi_scale;
   const char* const* cands = bold ? k_bold : k_regular;
-  const int count =
-      bold ? static_cast<int>(sizeof(k_bold) / sizeof(k_bold[0]))
-           : static_cast<int>(sizeof(k_regular) / sizeof(k_regular[0]));
+  const int count = bold ? static_cast<int>(sizeof(k_bold) / sizeof(k_bold[0]))
+                         : static_cast<int>(sizeof(k_regular) / sizeof(k_regular[0]));
   for (int i = 0; i < count; ++i) {
     ImFontConfig cfg;
     cfg.FontNo = 0;

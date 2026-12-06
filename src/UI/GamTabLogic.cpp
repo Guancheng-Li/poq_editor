@@ -1,29 +1,29 @@
 // GAM 存档 tab —— 打开/保存/剪贴板/无中生有(计划 P3 自 TabGam.cpp 拆出)。
 
 #include "UI/GamTabLogic.h"
+
 #include <windows.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <map>
-#include <optional>
 #include <string>
 #include <vector>
+
+#include "Core/FileBackup.h"
 #include "Core/GamFile.h"
-#include "Core/GameModder.h"
 #include "Core/ItemData.h"
 #include "Core/JsonTemplate.h"
 #include "Core/TextCodec.h"
-#include "Native/ProcessMemory.h"
+#include "UI/ApiChar.h"
 #include "UI/App.h"
 #include "UI/AppGamState.h"
+#include "UI/GamItemSelection.h"
+#include "UI/UiBackupClose.h"
 
 namespace poq {
 
 static void apply_gam_paste_attr(App& app, int idx, bool withIdent);
-
-static std::wstring gam_prefs_path() {
-  return app_dir_w() + L"\\poqeditor_gam.ini";
-}
 
 // 道具修改属性名(UTF-8) -> 该属性在 G_Info 里的词条名(UTF-8)。差异:
 // "普通攻击"↔"普通攻击力"; "X属性攻击"↔"X系攻击力"; "普通防御"↔"普通防御力";
@@ -92,47 +92,9 @@ std::string gam_format_item_tip(const App& app, const std::vector<uint8_t>& rec)
   return out;
 }
 
-static void gam_save_prefs(const std::string& last_dir) {
-  FILE* fp = _wfopen(gam_prefs_path().c_str(), L"wb");
-  if (!fp) return;
-  fwrite(last_dir.data(), 1, last_dir.size(), fp);
-  fclose(fp);
-}
-
-static std::wstring gam_initial_dir(App& app) {
-  // 游戏运行时优先定位到其存档目录 System\game
-  std::optional<unsigned int> pid;
-  if (app.modder().mem().is_open())
-    pid = app.modder().pid();
-  else if (auto s = try_get_selected_pid(app))
-    pid = s;
-  if (!pid) pid = find_poq_pid(app);
-  if (pid) {
-    auto path = poq::ProcessMemory::find_module_path(*pid, "POQ.exe");
-    if (path) {
-      std::string p = *path;
-      size_t pos = p.find_last_of("/\\");
-      if (pos != std::string::npos) {
-        std::string exedir = p.substr(0, pos);
-        std::wstring sdir = utf8_to_wide(exedir + "\\System\\game");
-        if (::GetFileAttributesW(sdir.c_str()) != INVALID_FILE_ATTRIBUTES) return sdir;
-        std::wstring dir = utf8_to_wide(exedir);
-        if (!dir.empty() && ::GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES)
-          return dir;
-      }
-    }
-  }
-  // 游戏未运行:记忆上次打开目录
-  if (!app.gam().gam_last_dir.empty()) {
-    std::wstring w = utf8_to_wide(app.gam().gam_last_dir);
-    if (::GetFileAttributesW(w.c_str()) != INVALID_FILE_ATTRIBUTES) return w;
-  }
-  return app_dir_w();
-}
-
 void gam_on_open(App& app) {
-  std::string sel =
-      open_file_dialog(gam_initial_dir(app), L"GAM 存档 (*.gam)\0*.gam\0所有文件 (*)\0*.*\0\0");
+  std::string sel = open_game_file_dialog(app, GameDirectory::Gam,
+                                          L"GAM 存档 (*.gam)\0*.gam\0所有文件 (*)\0*.*\0\0");
   if (sel.empty()) return;
   poq::GamFile gf;
   std::string err;
@@ -140,11 +102,11 @@ void gam_on_open(App& app) {
     msg_box("打开失败", err, MB_ICONERROR);
     return;
   }
-  // 打开时自动备份原文件: <base>.<yyyymmddhhMMss>.bak.gam
+  // 打开时自动备份原文件: 统一命名 <原文件名含后缀>.<YYYYMMDDHHMMSS>.bak
   {
     std::wstring w = utf8_to_wide(sel);
-    std::wstring bak = timestamped_bak_path(w);
-    if (::CopyFileW(w.c_str(), bak.c_str(), FALSE)) track_backup(w, bak);
+    std::wstring bak;
+    if (poq::FileBackup::create_backup(w, &bak)) track_backup(w, bak);
   }
   app.gam().gam_file = std::move(gf);
   app.gam().gam_regions_items = -1;
@@ -155,65 +117,81 @@ void gam_on_open(App& app) {
   app.gam().gam_sel_container = -1;
   app.gam().gam_sel_item = -1;
   app.gam().gam_edit_loaded_item = -1;
-  app.gam().gam_ginfo_pending = false;
-  // 记忆上次打开目录(下次打开gam默认进该目录, 持久化到 exe 同级 ini)
-  {
-    size_t pos = sel.find_last_of("/\\");
-    if (pos != std::string::npos) app.gam().gam_last_dir = sel.substr(0, pos);
-  }
-  gam_save_prefs(app.gam().gam_last_dir);
   app.set_status("GAM 已打开: " + app.gam().gam_path + "（容器 " +
                  std::to_string(app.gam().gam_file.containers.size()) + "，物品 " +
                  std::to_string(app.gam().gam_file.items.size()) + "）");
 }
 
 void gam_on_save(App& app) {
-  if (!app.gam().gam_loaded) {
+  AppGamState& gam = app.gam();
+  if (!gam.gam_loaded) {
     msg_box("提示", "请先打开 gam 存档。", MB_ICONINFORMATION);
     return;
   }
-  // 提交当前物品的词条编辑(装配回 G_Info)
-  if (gam_sel_mode(app) == 1)
-    gam_commit_g_info(app, app.gam().gam_file.items[static_cast<size_t>(app.gam().gam_sel_item)]);
+  // 提交当前物品的节点编辑(只补丁式改写节点, 不动 G_Info)
+  if (gam_sel_mode(app) == 1) {
+    gam_commit_nodes(app, gam.gam_file.items[static_cast<size_t>(gam.gam_sel_item)]);
+  }
+  const auto selection_offset =
+      remember_gam_selection(gam.gam_file, gam.gam_sel_container, gam.gam_sel_item);
+  const bool had_item_selection = gam.gam_sel_item >= 0;
   // 组装待插入记录(所有 is_new 物品 -> 按其当前内容重编)
   std::vector<std::pair<int, std::vector<uint8_t>>> added;
-  for (size_t i = 0; i < app.gam().gam_file.items.size(); ++i) {
-    const auto& it = app.gam().gam_file.items[i];
-    if (!it.is_new) continue;
-    int ci = -1;
-    for (size_t c = 0; c < app.gam().gam_file.containers.size(); ++c)
-      for (int idx : app.gam().gam_file.containers[c].item_idx)
-        if (idx == static_cast<int>(i)) {
-          ci = static_cast<int>(c);
-          break;
-        }
-    if (ci >= 0) {
-      std::vector<uint8_t> rec;
-      if (poq::GamItem::build_record(it, rec)) added.push_back({ci, std::move(rec)});
+  for (size_t item_index = 0; item_index < gam.gam_file.items.size(); ++item_index) {
+    const auto& item = gam.gam_file.items[item_index];
+    if (!item.is_new || item.removed) {
+      continue;
+    }
+    for (size_t container_index = 0; container_index < gam.gam_file.containers.size();
+         ++container_index) {
+      const auto& item_indices = gam.gam_file.containers[container_index].item_idx;
+      if (std::find(item_indices.begin(), item_indices.end(), static_cast<int>(item_index)) ==
+          item_indices.end()) {
+        continue;
+      }
+      std::vector<uint8_t> record;
+      if (GamItem::build_record(item, record)) {
+        added.emplace_back(static_cast<int>(container_index), std::move(record));
+      }
+      break;
     }
   }
   std::string err;
-  if (!poq::GamFile::save(app.gam().gam_file, app.gam().gam_path, added, err)) {
+  if (!GamFile::save(gam.gam_file, gam.gam_path, added, err)) {
     msg_box("保存失败", err, MB_ICONERROR);
     return;
   }
-  app.gam().gam_filter_dirty = true;
-  app.gam().gam_live_counts_dirty = true;
-  app.set_status("GAM 已保存：" + app.gam().gam_path + "（新增 " + std::to_string(added.size()) +
-                 " 件）");
-  // 重载同步内存(位置/偏移已整体后移)
-  poq::GamFile gf;
-  std::string e;
-  if (poq::GamFile::load(app.gam().gam_path, gf, e)) {
-    int keep_c = app.gam().gam_sel_container, keep_i = app.gam().gam_sel_item;
-    app.gam().gam_file = std::move(gf);
-    app.gam().gam_regions_items = -1;
-    app.gam().gam_filter_dirty = true;
-    app.gam().gam_live_counts_dirty = true;
-    app.gam().gam_sel_container = keep_c;
-    app.gam().gam_sel_item = keep_i;
-    app.gam().gam_edit_loaded_item = -1;
+
+  GamFile reloaded;
+  const bool reload_ok = GamFile::load(gam.gam_path, reloaded, err);
+  gam.gam_sel_item = restore_gam_selection(gam.gam_file, reload_ok ? &reloaded : nullptr,
+                                           gam.gam_sel_container, selection_offset);
+  if (reload_ok) {
+    gam.gam_file = std::move(reloaded);
   }
+  if (gam.gam_sel_container >= static_cast<int>(gam.gam_file.containers.size())) {
+    gam.gam_sel_container = -1;
+  }
+
+  // 保存已发布新的场景。两种重载结果都需要刷新树和编辑缓冲。
+  gam.gam_regions_items = -1;
+  gam.gam_filter_dirty = true;
+  gam.gam_live_counts_dirty = true;
+  gam.gam_edit_loaded_item = -1;
+  gam.gam_nodes.clear();
+  gam.gam_grow_sel.clear();
+  gam.gam_gtext_seen.clear();
+  gam.gam_nodes_dirty = false;
+  gam.gam_name_buf[0] = '\0';
+  gam.gam_alias_buf[0] = '\0';
+
+  std::string status =
+      reload_ok ? "GAM 已保存：" + gam.gam_path + "（新增 " + std::to_string(added.size()) + " 件）"
+                : "GAM 已写盘, 但重新打开失败: " + err;
+  if (had_item_selection && gam.gam_sel_item < 0) {
+    status += "（已取消物品选择）";
+  }
+  app.set_status(status);
 }
 
 // 非装备记录(技能等): 词条数组里含"装备属性表(0x00..0x62)之外"的 id(技能属性在 0x10x/0x11x)。
@@ -328,7 +306,8 @@ void gam_on_copy_attr(App& app) {
     int32_t v = it.get_field(f.name, &ok);
     if (ok) app.gam().gam_clip_fields[f.name] = v;
   }
-  app.gam().gam_clip_ginfo = it.get_g_info();
+  // 词条载荷按顺序复制原始节点(含未命名 DWORD 与系数), 不再搬 G_Info 文本。
+  app.gam().gam_clip_nodes = it.affixes;
   app.gam().gam_clip_name = poq::gbk_to_utf8(it.name);  // 名字(UTF-8, 供询问框显示)
   app.gam().gam_clip_alias = it.alias;
   app.gam().gam_has_attrs = true;
@@ -369,12 +348,17 @@ void gam_on_paste_attr(App& app) {
 static void apply_gam_paste_attr(App& app, int idx, bool withIdent) {
   if (idx < 0 || idx >= static_cast<int>(app.gam().gam_file.items.size())) return;
   poq::GamItem& it = app.gam().gam_file.items[static_cast<size_t>(idx)];
-  bool ginfo_ok = true;
+  bool affix_ok = true;
   for (const auto& kv : app.gam().gam_clip_fields) {
     if (!withIdent && kv.first == "type") continue;  // 类型归入"名字/别名"一档
     it.set_field(kv.first.c_str(), kv.second);
   }
-  if (!app.gam().gam_clip_ginfo.empty()) ginfo_ok = it.set_g_info(app.gam().gam_clip_ginfo);
+  // 词条按原节点逐条覆盖(同 ID 的重复节点与系数原样保留), 不调用 set_g_info。
+  // 节点数相同时 patch_affixes 只改节点区; 不同才整链重编。
+  if (!app.gam().gam_clip_nodes.empty()) {
+    affix_ok = it.patch_affixes(app.gam().gam_clip_nodes);
+    if (!affix_ok) affix_ok = it.set_affixes(app.gam().gam_clip_nodes);
+  }
   if (withIdent) {
     if (!app.gam().gam_clip_name.empty()) it.set_name(poq::utf8_to_gbk(app.gam().gam_clip_name));
     if (!app.gam().gam_clip_alias.empty()) it.set_alias(app.gam().gam_clip_alias);
@@ -384,7 +368,7 @@ static void apply_gam_paste_attr(App& app, int idx, bool withIdent) {
   std::string msg = std::string(withIdent ? "已粘贴属性+名字/别名/类型到 "
                                           : "已粘贴属性(名字/别名/类型保持原样)到 ") +
                     it.alias;
-  if (!ginfo_ok) msg += "（词条文本无法原位覆盖，已保留原词条）";
+  if (!affix_ok) msg += "（该物品没有可用的词条链，词条未改动）";
   msg += "。记得点\"保存文件\"。";
   app.set_status(msg);
 }
@@ -392,8 +376,7 @@ static void apply_gam_paste_attr(App& app, int idx, bool withIdent) {
 void gam_on_create(App& app) {
   if (!app.gam().gam_cat_loaded || app.gam().gam_sel_cat < 0 ||
       app.gam().gam_sel_cat >= static_cast<int>(app.gam().gam_catalog.cats.size())) {
-    msg_box("提示", "物品目录未加载（缺少 gam_catalog.bin，请放 exe 目录或 data 子目录）。",
-            MB_ICONINFORMATION);
+    msg_box("提示", "内置物品目录未加载，请检查程序文件是否完整。", MB_ICONINFORMATION);
     return;
   }
   const auto& ents = app.gam().gam_catalog.items[static_cast<size_t>(app.gam().gam_sel_cat)];
@@ -423,11 +406,21 @@ void gam_on_create(App& app) {
   app.set_status("已创建物品：" + gam_item_disp_name(app, e.name));
 }
 
-void gam_commit_g_info(App& app, GamItem& it) {
-  std::string txt;
-  if (!GamItem::build_g_info_text(app.gam().gam_gheader, app.gam().gam_grows, txt)) return;
-  if (txt == app.gam().gam_gtext_loaded) return;
-  if (it.set_g_info(txt)) app.gam().gam_gtext_loaded = txt;
+// 把界面上的节点编辑提交到物品。节点数不变时只补丁式改写被编辑的节点
+// (G_Info 与记录长度都不动); 节点数变了才整链重编(记录会变长, 由保存流程重排)。
+void gam_commit_nodes(App& app, GamItem& it) {
+  if (!app.gam().gam_nodes_dirty) return;
+  if (app.gam().gam_nodes == it.affixes) {  // 界面没改(或已提交过)
+    app.gam().gam_nodes_dirty = false;
+    return;
+  }
+  if (it.patch_affixes(app.gam().gam_nodes)) {
+    app.gam().gam_nodes_dirty = false;
+    return;
+  }
+  // 结构变化(增/删/清空)或没有可用词条链: 整链重编。
+  // set_affixes 只动节点区与末尾长度字段, 不触碰 G_Info 文本。
+  if (it.set_affixes(app.gam().gam_nodes)) app.gam().gam_nodes_dirty = false;
 }
 
 }  // namespace poq

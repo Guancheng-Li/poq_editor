@@ -2,10 +2,14 @@
 
 #include <cstdio>
 #include <string>
+
 #include "imgui.h"
+
+#include "UI/ApiGm.h"
 #include "UI/App.h"
 #include "UI/AppCfgState.h"
 #include "UI/GmTabLogic.h"
+#include "UI/NumericInput.h"
 
 namespace poq {
 
@@ -48,7 +52,7 @@ void render_gm_tab(App& app) {
   ImGui::SameLine();
   // 右侧固定部分:执行次数checkbox + 次数输入框 + 执行按钮(与激活/读取配置同宽),整体右对齐
   const float ck_total = ImGui::GetFrameHeight() + spacing + ImGui::CalcTextSize("执行次数").x;
-  const float count_w = 80.0f;
+  const float count_w = 130.0f;
   const float right_fixed = ck_total + count_w + gm_btn_w + spacing * 2.0f;
   float cmd_w = ImGui::GetContentRegionAvail().x - right_fixed - spacing;
   if (cmd_w < 150.0f) cmd_w = 150.0f;
@@ -61,12 +65,17 @@ void render_gm_tab(App& app) {
   if (ImGui::Checkbox("执行次数", &ck)) app.ck_count = ck;
   ImGui::SameLine();
   bool count_en = app.gm_active && app.ck_count;
-  if (!count_en) ImGui::BeginDisabled();
-  ImGui::SetNextItemWidth(80);
-  if (ImGui::InputText("##gm_count", app.gm_count_buf, sizeof(app.gm_count_buf),
-                       ImGuiInputTextFlags_EnterReturnsTrue))
-    exec_pressed = true;
-  if (!count_en) ImGui::EndDisabled();
+  if (!count_en) {
+    ImGui::BeginDisabled();
+  }
+  ImGui::SetNextItemWidth(count_w);
+  bool count_submitted = false;
+  input_integer_text("##gm_count", app.gm_count_buf, sizeof(app.gm_count_buf), 1, 20, 1,
+                     IntegerTextFormat::Decimal, &count_submitted);
+  exec_pressed = exec_pressed || count_submitted;
+  if (!count_en) {
+    ImGui::EndDisabled();
+  }
   ImGui::SameLine();
   if (app.gm_exec_pending) ImGui::BeginDisabled();
   if (ImGui::Button(app.gm_exec_pending ? "执行中…" : "执行", ImVec2(gm_btn_w, 0)))

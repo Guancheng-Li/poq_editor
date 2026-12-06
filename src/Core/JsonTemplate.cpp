@@ -1,4 +1,5 @@
 #include "Core/JsonTemplate.h"
+
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -6,6 +7,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+
 #include "Core/ItemData.h"
 #include "Core/Json.h"
 
@@ -151,6 +153,10 @@ TemplateLoadResult JsonTemplate::load(const std::string& path,
     // 旧键也指向同一字段, 老模板仍能导入; 导出统一用新名。
     if (f.label == "道具名字") field_map["武器名字"] = &f;
     if (f.label == "道具别名") field_map["武器别名"] = &f;
+    // 同理: "武器等级"已改名"道具等级"。
+    if (f.label == "道具等级") field_map["武器等级"] = &f;
+    // 同理: "武器ID"已改名"道具ID"。只读字段导入只回填界面, 不会写回内存。
+    if (f.label == "道具ID") field_map["武器ID"] = &f;
   }
 
   TemplateLoadResult result;
@@ -160,8 +166,9 @@ TemplateLoadResult JsonTemplate::load(const std::string& path,
     if (kv.first == "属性列表") continue;
     std::string label = kv.first;
     auto fit = field_map.find(label);
-    if (fit == field_map.end() || fit->second->readonly) continue;  // 未知字段/只读:跳过
-    if (fit->second->type == "string_ptr") {                        // 字符串字段(道具名字/道具别名)
+    // 只读字段(道具ID)也收进结果: 导入后只回填界面, 写内存时仍按 readonly 跳过。
+    if (fit == field_map.end()) continue;     // 未知字段: 跳过
+    if (fit->second->type == "string_ptr") {  // 字符串字段(道具名字/道具别名)
       if (kv.second.is_string() && !kv.second.string.empty())
         result.basic_strings[fit->second->label] = kv.second.string;
       continue;

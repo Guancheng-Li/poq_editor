@@ -13,7 +13,6 @@ struct CharFieldCfg;
 
 // ---- TabChar.cpp: 进程/初始化/道具逻辑/道具 UI ----
 std::optional<unsigned int> try_get_selected_pid(const App& app);
-std::optional<unsigned int> find_poq_pid(const App& app);
 void on_init(App& app);
 void on_raw_read(App& app);
 void on_raw_write(App& app);
@@ -22,7 +21,7 @@ std::string field_value_display(const App& app, const char* label, int v);
 
 // ---- ItemTabLogic.cpp: 道具 tab 读写/模板/复制 ----
 void on_read(App& app);
-void tick_item_read(App& app, float dt);
+void tick_item_read(App& app);
 void on_save(App& app);
 void on_copy_prev_item(App& app);
 void on_load_tpl(App& app);
@@ -35,10 +34,12 @@ void rebuild_char_widgets(App& app);
 void on_char_read(App& app);
 void on_char_save(App& app);
 void on_money_apply(App& app);
+bool release_character_locks(App& app);
 void on_invincible_toggled(App& app, bool checked);
 void on_kill_toggled(App& app, bool checked);
 void tick_lock(App& app, float dt);
 void render_basic_fields(App& app);
+void render_attr_buttons(App& app);
 void render_attr_table(App& app, float height);
 void render_char_tab(App& app);
 

@@ -9,7 +9,10 @@
 #include <optional>
 #include <string>
 #include <vector>
+
+#include "Core/GmCmd.h"
 #include "UI/AppCommon.h"
+#include "UI/DialogDirectories.h"
 
 namespace poq {
 
@@ -18,9 +21,13 @@ struct AppCharState;
 struct AppCfgState;
 struct AppItemState;
 struct AppProcessState;
+struct AppSaveState;
+struct SummonTabState;
 class GameModder;
 
 struct App {
+  DialogDirectoryState dialog_directories;
+
   std::unique_ptr<AppCfgState> cfg_;
   AppCfgState& cfg() noexcept;
   const AppCfgState& cfg() const noexcept;
@@ -38,7 +45,7 @@ struct App {
   const AppProcessState& proc() const noexcept;
 
   // ---- 使用说明弹窗 ----
-  // cur_tab:当前主 tab 下标(0=人物 1=道具 2=召唤 3=GM 4=H2,5/6=调试 tab);
+  // cur_tab: help-page ID (0=use 1=道具 2=召唤 3=GM 4=H2 5=gam 6=淘汰人物,7/8=调试);
   // help_jump/help_tab:点"使用说明"瞬间要跳到的 tab(仅弹窗打开后第一帧生效)。
   int cur_tab = 0;
   int help_tab = 0;
@@ -54,25 +61,9 @@ struct App {
   const AppCharState& char_state() const noexcept;
 
   // ---- 召唤修改(task7)----
-  bool summon_active = false;     // 激活态(激活后按钮变"取消",刷新可点)
-  std::string summon_log;         // 召唤工具输出(F12 调试模式显示)
-  std::string summon_mode_cache;  // 上次渲染的版本,检测切换并重置激活态
-  int sm_group = 0;               // 召唤归属: 0=队友 1=盟友(v1.30 另含 2=敌方)
-  int sm_count = 0;               // v1.30: 一次召唤最多造几只(0=不干预, 用技能原始数量=5)
-  float summon_hp_accum = 0.0f;   // 激活后补满召唤血槽(0.5s 间隔)
-  int sm_kind = 0;                // 单选: 0=野兽 1=刺客 2=秦兵 3=其它(v1.30)
-  int sm_mon = 0;                 // 野兽 mon_type(0-9, 两版工具均支持)
-  bool sm_beast_wild = false;     // v1.30: 朱厌/善翼从类型表 field[0] 选模板
-  int sm_beast_sub = 0;           // --beast_sub_type 索引
-  std::vector<std::string> sm_beast_wild_items;  // 类型表扫描结果(下拉文案)
-  int sm_misc = 0;                               // sm_kind==3 时下拉索引
-  char sm_misc_search[64] = "";                  // 召唤其它: 模糊搜索(名称/别名/rec)
-  std::vector<int> sm_misc_recs;                 // 与 sm_misc_items 一一对应 type_table rec
-  std::vector<std::string> sm_misc_items;
-  int sm_assassin = 0;            // 刺客(0=弓箭 1=带刀)
-  int sm_soldier = 0;             // 秦兵(0=随机 1-6=六大类)
-  std::vector<int> sm_sub_items;  // 当前秦兵大类的子类(原索引; Steam 过滤旧重剑)
-  int sm_sub = -1;                // 选中子类(原索引)
+  std::unique_ptr<SummonTabState> summon_;
+  SummonTabState& summon_state() noexcept;
+  const SummonTabState& summon_state() const noexcept;
 
   // ---- GM命令(task8)----
   bool gm_active = false;       // 当前 GM 是否已激活(is_gm_ready 决定)
@@ -93,6 +84,7 @@ struct App {
   bool gm_cmdlist_focused = false;  // 常用命令列表当前是否持有焦点(持有时箭头留给列表)
   // 连发执行(间隔 100ms): 由 tick_gm 驱动, 不 Sleep 卡 UI。
   bool gm_exec_pending = false;
+  std::optional<gm_cmd::CommandTarget> gm_exec_target;
   std::string gm_exec_cmd;
   int gm_exec_remaining = 0;  // 首轮已在 on_gm_exec 发送, 此处为剩余次数
   int gm_exec_total = 0;
@@ -111,6 +103,11 @@ struct App {
   std::unique_ptr<AppGamState> gam_;
   AppGamState& gam() noexcept;
   const AppGamState& gam() const noexcept;
+
+  // ---- 存档修改(.use): 见 AppSaveState —— App.h 不 include 解析实现。----
+  std::unique_ptr<AppSaveState> save_;
+  AppSaveState& save_state() noexcept;
+  const AppSaveState& save_state() const noexcept;
 
   // ---- 状态 ----
   bool hidden = true;        // F12 前隐藏调试 tab
@@ -141,10 +138,3 @@ struct App {
   void set_status(const std::string& msg);  // 定义见 App.cpp
 };
 }  // namespace poq
-
-#include "UI/ApiChar.h"    // 人物/道具 tab 跨文件声明
-#include "UI/ApiGam.h"     // GAM 存档 tab
-#include "UI/ApiGm.h"      // GM 命令 tab
-#include "UI/ApiH2.h"      // H2 加解密 tab
-#include "UI/ApiMain.h"    // 主窗口 / 帮助
-#include "UI/ApiSummon.h"  // 召唤 tab

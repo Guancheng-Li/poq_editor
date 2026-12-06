@@ -1,19 +1,26 @@
 // GameModder —— 关闭 / 还原 hook(从 GameModderInject 拆出)。
 #include <windows.h>
+
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+
 #include "Core/GameModder.h"
 #include "Core/GameModderInternal.h"
 
 namespace poq {
 
 void GameModder::reset_state() {
+  pid_ = 0;
+  ++item_session_;
   hook_addr_ = 0;
   cur_item_addr_ = 0;
+  capture_serial_addr_ = 0;
   alloc_base_ = 0;
   pool_base_ = 0;
   pool_size_ = 0;
+  pool_published_ = false;
   orig_bytes_.clear();
 }
 
@@ -22,7 +29,14 @@ bool GameModder::is_hook_injected(unsigned int pid) {
   auto base = ProcessMemory::find_module_base(pid, cfg.module);
   if (!base) return false;
   try {
-    return mem_.read(*base + cfg.offset, 1)[0] == 0xE9;
+    if (!is_injected() || pid != pid_) {
+      return false;
+    }
+    const auto instruction = mem_.read(*base + cfg.offset, 5);
+    uint32_t relative = 0;
+    std::memcpy(&relative, instruction.data() + 1, sizeof(relative));
+    return instruction[0] == 0xe8 && ((*base + cfg.offset + 5 + relative) & 0xffffffffULL) ==
+                                         alloc_base_ + modder_detail::kItemCaptureCodeOffset;
   } catch (...) {
     return false;
   }
@@ -34,6 +48,21 @@ GameModder::CloseResult GameModder::close() {
   CloseResult r;
   last_close_error_.clear();
   last_close_failed_ = false;
+  if (mem_.is_open() && !mem_.is_process_alive()) {
+    r.process_exited = true;
+    reset_state();
+    mem_.close();
+    return r;
+  }
+
+  if (pool_base_ && pool_published_) {
+    // Item chains outlive the editor and may still be traversed by the game.
+    r.pool_retained = true;
+    r.pool_freed = false;
+    pool_base_ = 0;
+    pool_size_ = 0;
+    pool_published_ = false;
+  }
 
   const bool self_injected = mem_.is_open() && hook_addr_ && !orig_bytes_.empty();
   if (self_injected) {
@@ -41,9 +70,15 @@ GameModder::CloseResult GameModder::close() {
     bool restored = false;
     std::string why;
     try {
-      // 还原的是可执行代码 -> 走 write_code 顺带 flush 指令缓存
-      mem_.write_code(hook_addr_, orig_bytes_);
-      restored = true;
+      const auto restore_call = [&] {
+        mem_.write_code(hook_addr_, orig_bytes_);
+        restored = mem_.read(hook_addr_, static_cast<int>(orig_bytes_.size())) == orig_bytes_;
+      };
+      if (pid_ == ::GetCurrentProcessId()) {
+        restore_call();
+      } else {
+        mem_.run_while_suspended(restore_call);
+      }
     } catch (const std::exception& ex) {
       why = std::string("hook 还原写入失败: ") + ex.what();
     }
@@ -62,6 +97,9 @@ GameModder::CloseResult GameModder::close() {
     }
     r.hook_restored = restored;
     if (!restored) {
+      if (why.empty()) {
+        why = "hook 还原后校验不一致";
+      }
       // 3) 还原失败: 保留 cave 与恢复所需状态, 绝不释放
       r.cave_freed = false;
       r.error = why;
@@ -79,21 +117,21 @@ GameModder::CloseResult GameModder::close() {
       }
       r.error += extra;
       // 清本地注入状态(地址/原始字节), 但**不**释放 cave;
-      // 残留的 E9 无法再还原, 只能提示用户重启游戏。
-      hook_addr_ = 0;
-      cur_item_addr_ = 0;
-      alloc_base_ = 0;
-      pool_base_ = 0;
-      pool_size_ = 0;
-      orig_bytes_.clear();
+      // 残留的 CALL 继续指向保留的分配, 只能提示用户重启游戏。
+      reset_state();
       mem_.close();
       return r;
     }
-    // 4) 还原成功 -> 可以安全释放 cave
+    // 4) Keep remote wrappers alive for calls that were already inside the native setter.
     try {
       if (alloc_base_) {
-        mem_.free(alloc_base_);
-        r.cave_freed = true;
+        if (pid_ == ::GetCurrentProcessId()) {
+          mem_.free(alloc_base_);
+        } else {
+          // The CALL is restored, but a previously entered setter may still return to the wrapper.
+          r.cave_freed = false;
+          r.cave_retained = true;
+        }
       }
     } catch (const std::exception& ex) {
       r.cave_freed = false;

@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "Core/SaveAffixNode.h"
+
 namespace poq {
 
 /// GAM 存档物品记录(对应 python gamkit.gam._parse_leaf)
@@ -67,21 +69,16 @@ struct GamItem {
   static bool build_record(const GamItem& it, std::vector<uint8_t>& out);
 
   // ---- 词条数组(记录末尾, 与运行时内存 attr 节点同构; 游戏真正读的是它) ----
-  // 布局: [dword count][N × (dword 0x2C, dword 0xFFFFFFFF, 36B 负载)][dword 内容长度]
-  // 负载: +0x00 id, +0x04 激活(1/0), +0x08 颜色(0白1蓝2浅蓝3金),
-  //       +0x10 系数A, +0x14 值(float), +0x1C 系数C
-  struct AffixNode {
-    int32_t id = 0;
-    uint32_t active = 1;
-    uint32_t color = 0;
-    float a = 0;
-    float value = 0;
-    float c = 0;
-  };
+  // 布局: [dword count][N × 44 字节词条节点][dword 内容长度]
+  using AffixNode = SaveAffixNode;
   std::vector<AffixNode> affixes;
   size_t affix_tail = 0;     // 词条区总字节 = 4 + 44*N + 4; 区首 = content.size()-affix_tail
   bool has_affixes = false;  // 数组不是必备结构; 无则不可新增词条
-  bool no_sync = false;      // true 时 set_g_info 不重建词条数组(补长度这类"只动文本末尾"的操作用)
+  bool no_sync = false;      // true 时 set_g_info 不重建词条数组(只动文本末尾的补长度操作用)
+
+  /// 只补丁式改写已有节点: 节点数不变时逐节点原地写 44 字节, 其余字节(含 G_Info)不动。
+  /// 节点数变化返回 false, 调用方应改用 set_affixes(整链重编, 记录会变长)。
+  bool patch_affixes(const std::vector<AffixNode>& list);
 
   /// 解析记录末尾的词条数组。
   void parse_affixes();
@@ -118,6 +115,8 @@ public:
   uint32_t cont_len = 0;  // 头 dword[2] = 首容器长度
   std::vector<GamContainer> containers;
   std::vector<GamItem> items;
+  // Verified total-length trailers: file offset of the DWORD -> start of its group.
+  std::map<size_t, size_t> length_echo_starts;
 
   /// 解析 .gam。失败返回 false(附带 err)。
   static bool load(const std::string& path, GamFile& out, std::string& err);

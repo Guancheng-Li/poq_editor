@@ -1,4 +1,5 @@
 #include "GamCatalog.h"
+
 #include <cstdio>
 #include <cstring>
 
@@ -28,7 +29,14 @@ bool GamCatalog::load_file(const std::string& path) {
     return false;
   }
   fclose(fp);
+  return load_bytes(d.data(), d.size());
+}
 
+bool GamCatalog::load_bytes(const uint8_t* data, size_t size) {
+  if (data == nullptr || size < 16) {
+    return false;
+  }
+  const std::vector<uint8_t> d(data, data + size);
   if (memcmp(d.data(), "GAMCAT1", 8) != 0) return false;
   size_t pos = 8;
   uint32_t count = rd32(&d[pos]);
@@ -98,6 +106,14 @@ bool SceneCatalog::load_file(const std::string& path) {
     return false;
   }
   fclose(fp);
+  return load_bytes(d.data(), d.size());
+}
+
+bool SceneCatalog::load_bytes(const uint8_t* data, size_t size) {
+  if (data == nullptr || size < 16) {
+    return false;
+  }
+  const std::vector<uint8_t> d(data, data + size);
   if (memcmp(d.data(), "SCNCAT1\0", 8) != 0) return false;
   size_t pos = 8;
   uint32_t count = rd32(&d[pos]);
@@ -197,6 +213,14 @@ bool ItemNames::load_file(const std::string& path) {
     return false;
   }
   fclose(fp);
+  return load_bytes(d.data(), d.size());
+}
+
+bool ItemNames::load_bytes(const uint8_t* data, size_t size) {
+  if (data == nullptr || size < 16) {
+    return false;
+  }
+  const std::vector<uint8_t> d(data, data + size);
   if (memcmp(d.data(), "ITEMNM1\0", 8) != 0) return false;
   size_t pos = 8;
   uint32_t count = rd32(&d[pos]);

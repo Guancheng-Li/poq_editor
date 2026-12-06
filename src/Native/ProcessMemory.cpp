@@ -1,21 +1,27 @@
 #include "Native/ProcessMemory.h"
-#include "Native/ProcessMemoryDetail.h"
 
 #include <windows.h>
+
+#include <tlhelp32.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 
+#include "Native/ProcessMemoryDetail.h"
+
 namespace poq {
 
-using mem_detail::HandleGuard;
 using mem_detail::addr_hex;
 using mem_detail::append_le32;
 using mem_detail::decode_bytes;
 using mem_detail::format_win32_error;
+using mem_detail::HandleGuard;
 using mem_detail::trim;
 
 ProcessMemory::~ProcessMemory() {
@@ -41,9 +47,90 @@ void ProcessMemory::close() {
   pid_ = 0;
 }
 
+void ProcessMemory::run_while_suspended(const std::function<void()>& operation) {
+  if (!is_open() || !is_process_alive()) {
+    throw std::runtime_error("The target process is no longer available.");
+  }
+  if (pid_ == ::GetCurrentProcessId()) {
+    throw std::runtime_error("Cannot suspend the editor's own process.");
+  }
+  struct PausedThread {
+    HANDLE handle = nullptr;
+    bool suspended = false;
+    ~PausedThread() {
+      if (suspended) {
+        ::ResumeThread(handle);
+      }
+      if (handle != nullptr) {
+        ::CloseHandle(handle);
+      }
+    }
+  };
+  std::vector<std::unique_ptr<PausedThread>> paused_threads;
+  std::set<DWORD> paused_ids;
+  for (unsigned int pass = 0; pass < 4; ++pass) {
+    const HANDLE snapshot = ::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+      throw std::runtime_error("Cannot enumerate game threads before the memory operation.");
+    }
+    HandleGuard snapshot_guard(snapshot);
+    THREADENTRY32 entry{};
+    entry.dwSize = sizeof(entry);
+    if (::Thread32First(snapshot, &entry) == 0) {
+      throw std::runtime_error("Cannot read the game thread snapshot.");
+    }
+    bool found_new_thread = false;
+    do {
+      if (entry.th32OwnerProcessID != pid_ || paused_ids.count(entry.th32ThreadID) != 0) {
+        continue;
+      }
+      auto thread = std::make_unique<PausedThread>();
+      thread->handle = ::OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, FALSE,
+                                    entry.th32ThreadID);
+      if (thread->handle == nullptr) {
+        if (::GetLastError() == ERROR_INVALID_PARAMETER) {
+          continue;
+        }
+        throw std::runtime_error(
+            "Cannot pause all game threads; the memory operation was cancelled.");
+      }
+      const DWORD owner = ::GetProcessIdOfThread(thread->handle);
+      if (owner == 0) {
+        throw std::runtime_error(
+            "Cannot verify a game thread; the memory operation was cancelled.");
+      }
+      if (owner != pid_) {
+        continue;
+      }
+      paused_threads.push_back(std::move(thread));
+      auto& pending = *paused_threads.back();
+      if (::SuspendThread(pending.handle) == static_cast<DWORD>(-1)) {
+        DWORD exit_code = STILL_ACTIVE;
+        if (::GetExitCodeThread(pending.handle, &exit_code) != 0 && exit_code != STILL_ACTIVE) {
+          continue;
+        }
+        throw std::runtime_error("Cannot pause a game thread; the memory operation was cancelled.");
+      }
+      pending.suspended = true;
+      paused_ids.insert(entry.th32ThreadID);
+      found_new_thread = true;
+    } while (::Thread32Next(snapshot, &entry) != 0);
+    if (::GetLastError() != ERROR_NO_MORE_FILES) {
+      throw std::runtime_error("The game thread snapshot was incomplete.");
+    }
+    if (!found_new_thread && !paused_ids.empty()) {
+      operation();
+      return;
+    }
+  }
+  throw std::runtime_error("The game thread list changed; retry the memory operation.");
+}
+
 std::vector<RegionInfo> ProcessMemory::enumerate_regions() {
   std::vector<RegionInfo> list;
-  if (!is_open()) return list;
+  if (!is_open()) {
+    return list;
+  }
   uintptr_t addr = 0;
   while (addr < 0x7FFFFFFF) {
     MEMORY_BASIC_INFORMATION mbi{};
@@ -67,11 +154,14 @@ std::vector<RegionInfo> ProcessMemory::enumerate_regions() {
 
 std::vector<unsigned char> ProcessMemory::read(uintptr_t base_address, int n_size) {
   if (handle_ == nullptr) throw std::runtime_error("进程未打开");
+  if (n_size <= 0) {
+    throw std::runtime_error("读取内存的长度必须大于零");
+  }
   std::vector<unsigned char> buf(n_size);
   SIZE_T bytes_read = 0;
   BOOL ok = ::ReadProcessMemory(handle_, reinterpret_cast<LPCVOID>(base_address), buf.data(),
                                 static_cast<SIZE_T>(n_size), &bytes_read);
-  if (!ok) {
+  if (!ok || bytes_read != static_cast<SIZE_T>(n_size)) {
     DWORD err = ::GetLastError();
     throw std::runtime_error("ReadProcessMemory 失败 @ " + addr_hex(base_address) + ": " +
                              format_win32_error(err));
@@ -275,8 +365,18 @@ bool ProcessMemory::is_process_alive() const {
   return code == STILL_ACTIVE;
 }
 
+uint64_t ProcessMemory::process_creation_time() const {
+  FILETIME creation{}, exit{}, kernel{}, user{};
+  if (handle_ == nullptr || ::GetProcessTimes(handle_, &creation, &exit, &kernel, &user) == 0) {
+    throw std::runtime_error("Cannot identify the connected process lifetime.");
+  }
+  return (static_cast<uint64_t>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime;
+}
+
 void ProcessMemory::free(uintptr_t address) {
-  if (!is_open()) return;
+  if (!is_open()) {
+    return;
+  }
   ::VirtualFreeEx(handle_, reinterpret_cast<LPVOID>(address), 0, MEM_RELEASE);
 }
 

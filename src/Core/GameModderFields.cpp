@@ -1,10 +1,12 @@
 // GameModder —— 物品指针 / 基础属性读写。
 #include <windows.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+
 #include "Core/GameModder.h"
 #include "Core/GameModderInternal.h"
 
@@ -17,17 +19,89 @@ using modder_detail::gbk_encode_one;
 using modder_detail::hex_bytes;
 using modder_detail::utf8_to_codepoints;
 
+namespace {
+
+uintptr_t checked_field_address(uintptr_t base, uint32_t offset, size_t size) {
+  constexpr uintptr_t maximum_address = 0xFFFFFFFEu;
+  if (offset > 0x1000 || base < 0x10000 || base > maximum_address || size == 0 ||
+      size - 1 > maximum_address - base || offset > maximum_address - base - (size - 1))
+    throw std::runtime_error("Invalid item field address or offset.");
+  return base + offset;
+}
+
+std::string probe_string_bytes(ProcessMemory& memory, uintptr_t address) {
+  std::string bytes;
+  for (uint32_t index = 0; index <= 100; ++index) {
+    unsigned char byte = 0;
+    if (!memory.read_buf(checked_field_address(address, index, 1), &byte, 1))
+      throw std::runtime_error("Cannot probe item string capacity.");
+    if (byte == 0) return bytes;
+    bytes.push_back(static_cast<char>(byte));
+  }
+  throw std::runtime_error("Item string has no terminator within 100 bytes.");
+}
+
+std::string encode_field_string(const std::string& text, int configured_codepage) {
+  if (text.find('\0') != std::string::npos || text.size() > 400)
+    throw std::runtime_error("Invalid or overlong item string.");
+  if (configured_codepage < 0) throw std::runtime_error("Invalid item string codepage.");
+  if (text.empty()) return {};
+  const int text_size = static_cast<int>(text.size());
+  const int wide_size =
+      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), text_size, nullptr, 0);
+  if (wide_size == 0) throw std::runtime_error("Invalid UTF-8 item string.");
+  std::wstring wide_text(static_cast<size_t>(wide_size), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), text_size, wide_text.data(),
+                          wide_size) != wide_size)
+    throw std::runtime_error("Cannot decode item string.");
+  const UINT codepage = configured_codepage == 0 ? 936u : static_cast<UINT>(configured_codepage);
+  const bool utf8_codepage = codepage == CP_UTF8;
+  const DWORD flags = utf8_codepage ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS;
+  BOOL substituted = FALSE;
+  const int encoded_size =
+      WideCharToMultiByte(codepage, flags, wide_text.data(), wide_size, nullptr, 0, nullptr,
+                          utf8_codepage ? nullptr : &substituted);
+  if (encoded_size <= 0 || substituted)
+    throw std::runtime_error("Item string cannot be represented in its codepage.");
+  std::string encoded(static_cast<size_t>(encoded_size), '\0');
+  if (WideCharToMultiByte(codepage, flags, wide_text.data(), wide_size, encoded.data(),
+                          encoded_size, nullptr,
+                          utf8_codepage ? nullptr : &substituted) != encoded_size ||
+      substituted)
+    throw std::runtime_error("Cannot encode item string.");
+  return encoded;
+}
+
+struct StringWritePlan {
+  uintptr_t address = 0;
+  std::vector<unsigned char> bytes;
+};
+
+StringWritePlan prepare_string_write(ProcessMemory& memory, uintptr_t item_base,
+                                     const BasicFieldCfg& field, const std::string& text) {
+  const uintptr_t pointer = memory.read_u_int32(checked_field_address(item_base, field.offset, 4));
+  const std::string original = probe_string_bytes(memory, pointer);
+  const std::string replacement = encode_field_string(text, field.codepage);
+  if (replacement == original) return {};
+  if (replacement.size() > original.size())
+    throw std::runtime_error("Replacement item string exceeds its original byte capacity.");
+  StringWritePlan plan;
+  plan.address = pointer;
+  plan.bytes.assign(replacement.begin(), replacement.end());
+  plan.bytes.push_back(0);
+  return plan;
+}
+
+}  // namespace
+
 uintptr_t GameModder::get_item_pointer() {
-  if (!cur_item_addr_) return 0;
-  return static_cast<uintptr_t>(mem_.read_u_int32(cur_item_addr_));
+  return read_capture_record()[0];
 }
 
 uintptr_t GameModder::get_item_base() {
   uintptr_t p = get_item_pointer();
   if (!cur_item_addr_)
-    throw std::runtime_error(
-        "尚未注入捕获 hook:请检查是否已点\"初始化\"(注入失败时重新初始化)。"
-        "人物修改不受影响。");
+    throw std::runtime_error("尚未开始道具捕获:请先初始化, 再到道具页点击\"读取属性\"。");
   if (p == 0 || p == 0xFFFFFFFF)
     throw std::runtime_error("当前无手持物品:请在游戏中拾起物品并保持在光标上,再读取/保存。");
   return p + static_cast<uintptr_t>(static_cast<long long>(config_.current().item_base_adjust));
@@ -76,10 +150,26 @@ BasicState GameModder::read_basic_fields(uintptr_t item_base) {
 
 std::string GameModder::read_string_field(uintptr_t item_base, const BasicFieldCfg& f) {
   try {
-    uintptr_t ptr = mem_.read_u_int32(item_base + f.offset);
-    if (ptr == 0 || ptr == 0xFFFFFFFF) return "未知物品";
-    auto s = mem_.read_string_gbk(ptr, 100, f.codepage);
-    return s ? *s : std::string("未知物品");
+    const uintptr_t pointer = mem_.read_u_int32(checked_field_address(item_base, f.offset, 4));
+    const std::string bytes = probe_string_bytes(mem_, pointer);
+    if (bytes.empty() || f.codepage < 0) return "未知物品";
+    const UINT codepage = f.codepage == 0 ? 936u : static_cast<UINT>(f.codepage);
+    const int byte_count = static_cast<int>(bytes.size());
+    const int wide_size =
+        MultiByteToWideChar(codepage, MB_ERR_INVALID_CHARS, bytes.data(), byte_count, nullptr, 0);
+    if (wide_size <= 0) return "未知物品";
+    std::wstring wide_text(static_cast<size_t>(wide_size), L'\0');
+    if (MultiByteToWideChar(codepage, MB_ERR_INVALID_CHARS, bytes.data(), byte_count,
+                            wide_text.data(), wide_size) != wide_size)
+      return "未知物品";
+    const int utf8_size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide_text.data(),
+                                              wide_size, nullptr, 0, nullptr, nullptr);
+    if (utf8_size <= 0) return "未知物品";
+    std::string text(static_cast<size_t>(utf8_size), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide_text.data(), wide_size, text.data(),
+                            utf8_size, nullptr, nullptr) != utf8_size)
+      return "未知物品";
+    return text;
   } catch (...) {
     return "未知物品";
   }
@@ -87,35 +177,8 @@ std::string GameModder::read_string_field(uintptr_t item_base, const BasicFieldC
 
 void GameModder::write_string_field(uintptr_t item_base, const BasicFieldCfg& f,
                                     const std::string& text) {
-  // 把字符串(武器名字)原地写入 [item+offset] 指向的字符串位置。
-  // 按 GBK 编码 + 结尾 0。最多 50 个字符(按字符边界截断,不截断多字节汉字),
-  // 字节上限 100(50 个汉字正好 100 字节)。不改指针。
-  try {
-    uintptr_t ptr = mem_.read_u_int32(item_base + f.offset);
-    if (ptr == 0 || ptr == 0xFFFFFFFF) return;
-    // 计划 P1/P2(#10): 旧实现无条件写最多 101 字节, 而"上限 100"并不代表目标 buffer
-    // 真有 100 字节容量 —— 若旧字符串只分配了很小空间, 会覆盖相邻堆对象。
-    // 保守策略: 不超过"当前字符串实际长度"(装得下才写), 也不超过 100 字节硬上限。
-    // 代价: 比现字符串更长的新名字会被截断, 但不会破坏堆。
-    const size_t kMaxStringBytes = 100;  // 50 个汉字
-    size_t curLen = 0;
-    try {
-      auto opt = mem_.read_string_gbk(ptr, kMaxStringBytes + 1, f.codepage);
-      curLen = opt ? opt->size() : 0;
-    } catch (...) {
-      curLen = 0;  // 读不到就按最小容量处理
-    }
-    const size_t kLimit = std::min(curLen, kMaxStringBytes);
-    std::string data;
-    for (uint32_t cp : utf8_to_codepoints(text)) {
-      std::string chb = gbk_encode_one(cp);
-      if (data.size() + chb.size() > kLimit) break;
-      data += chb;
-    }
-    data.push_back('\0');
-    mem_.write(ptr, std::vector<unsigned char>(data.begin(), data.end()));
-  } catch (...) {
-  }
+  const auto plan = prepare_string_write(mem_, item_base, f, text);
+  if (!plan.bytes.empty()) mem_.write(plan.address, plan.bytes);
 }
 
 // ============================================================================
@@ -124,6 +187,17 @@ void GameModder::write_string_field(uintptr_t item_base, const BasicFieldCfg& f,
 
 void GameModder::write_basic_fields(uintptr_t item_base, const BasicState& values) {
   const ModeCfg& mode = config_.current();
+  std::map<std::string, StringWritePlan> string_plans;
+  // Complete string probes and layout validation before writing any basic field.
+  for (const auto& field : mode.basic_fields) {
+    checked_field_address(item_base, field.offset, field.type == "word" ? 2 : 4);
+    if (field.min && field.max && *field.min > *field.max)
+      throw std::runtime_error("Invalid basic field range.");
+    const auto replacement = values.strs.find(field.label);
+    if (!field.readonly && field.type == "string_ptr" && replacement != values.strs.end())
+      string_plans.emplace(field.label,
+                           prepare_string_write(mem_, item_base, field, replacement->second));
+  }
   // 类型值(force_when/conditional 都引用它):优先输入值,否则读内存
   const BasicFieldCfg* type_field = nullptr;
   for (const auto& f : mode.basic_fields)
@@ -187,8 +261,9 @@ void GameModder::write_basic_fields(uintptr_t item_base, const BasicState& value
     if (!has || f.readonly) continue;
     if (f.type == "string_ptr") {
       // 字符串字段(武器名字)直接写
-      auto sit = values.strs.find(f.label);
-      if (sit != values.strs.end()) write_string_field(item_base, f, sit->second);
+      const auto plan = string_plans.find(f.label);
+      if (plan != string_plans.end() && !plan->second.bytes.empty())
+        mem_.write(plan->second.address, plan->second.bytes);
       continue;
     }
     auto it = values.ints.find(f.label);

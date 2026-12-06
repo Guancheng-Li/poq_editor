@@ -24,6 +24,9 @@ bool swap_chain_occluded();
 
 ImFont* load_chinese_font(float dpi_scale, bool bold);
 
+using CloseDecision = bool (*)();
+// A false decision defers the default WM_CLOSE handling to the application.
+void set_close_decision(CloseDecision close_decision);
 LRESULT wnd_proc(HWND hwnd, UINT msg, WPARAM w_param, LPARAM l_param);
 
 ID3D11Device* d3d_device();

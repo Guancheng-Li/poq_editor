@@ -1,8 +1,10 @@
 // Steam 召唤 —— 内存补丁段(写后回读校验)。
-#include "Core/SummonSteamInternal.h"
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "Core/SummonSteamInternal.h"
 #include "Core/TextCodec.h"
 
 namespace poq {
@@ -64,10 +66,10 @@ int get_control_val(ProcessMemory& mem, uintptr_t mb) {
 
 bool patch_bytes(ProcessMemory& mem, uintptr_t addr, const std::vector<unsigned char>& data,
                  const std::string& label, uintptr_t mb, std::string& log) {
-  std::string off = mb ? " (MB+0x" + hex8_local(addr - mb) + ")" : "";
+  std::string off = (mb != 0u) ? " (MB+0x" + hex8_local(addr - mb) + ")" : "";
   try {
     std::vector<unsigned char> old = mem.read(addr, static_cast<int>(data.size()));
-    mem.write(addr, data);
+    mem.write_code(addr, data);
     std::vector<unsigned char> nw = mem.read(addr, static_cast<int>(data.size()));
     if (nw == data) {
       log += "  [OK] " + label + " @0x" + hex8_local(addr) + off;
@@ -79,7 +81,7 @@ bool patch_bytes(ProcessMemory& mem, uintptr_t addr, const std::vector<unsigned 
   } catch (const std::exception& e) {
     log += "  [!!] " + label + " 写入异常: " + e.what() + "\n";
   }
-  return false;
+  throw std::runtime_error(log);
 }
 
 void patch_type(ProcessMemory& mem, uintptr_t mb, int slot, std::string& log) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -18,7 +19,9 @@ struct ProcessInfo {
   /// display string for the process combo box.
   std::string display() const {
     std::string s = name;
-    if (!game_module.empty()) s += "  [" + game_module + "]";
+    if (!game_module.empty()) {
+      s += "  [" + game_module + "]";
+    }
     return s + "  (PID=" + std::to_string(pid) + ")";
   }
 };
@@ -50,20 +53,22 @@ public:
   ProcessMemory& operator=(const ProcessMemory&) = delete;
 
   /// Whether a process handle is currently open.
-  bool is_open() const { return handle_ != 0; }
+  bool is_open() const { return handle_ != nullptr; }
 
   /// Enumerate all processes, optionally filtered by a case-insensitive name
   /// substring.
   static std::vector<ProcessInfo> enumerate_processes(const std::string& name_filter = "");
 
-  /// Processes that run 秦殇: direct POQ.EXE or a wrapper (e.g. DxWnd) with POQ/EasyRPG loaded.
+  /// Processes that run the game: poq*.exe (excluding this editor) or a wrapper
+  /// (e.g. DxWnd) with POQ/EasyRPG loaded.
   static std::vector<ProcessInfo> enumerate_poq_targets();
 
   /// Enumerate the modules loaded in `pid` (SNAPMODULE|SNAPMODULE32 so a 64-bit
   /// caller can see the 32-bit target's modules).
   static std::vector<ModuleInfo> enumerate_modules(unsigned int pid);
 
-  /// find a module's base address by name (case-insensitive basename match).
+  /// Find a module's base address by name (case-insensitive basename match).
+  /// POQ.exe also resolves to the main module of a renamed poq*.exe game process.
   /// Returns nullopt if not found.
   static std::optional<uintptr_t> find_module_base(unsigned int pid, const std::string& name);
 
@@ -77,6 +82,10 @@ public:
 
   /// close the current handle, if any.
   void close();
+
+  /// Pause the target's threads for a bounded memory operation, resuming them on every exit.
+  /// The callback must not invoke code in the target process or display interactive dialogs.
+  void run_while_suspended(const std::function<void()>& operation);
 
   /// Enumerate the target process's committed memory regions whose protection
   /// allows reading (exact Protect in {1,2,4,0x20,0x40,0x80}, matching
@@ -171,6 +180,9 @@ public:
 
   /// 目标进程是否仍存活(句柄有效且未退出)。
   bool is_process_alive() const;
+
+  /// Creation time from this open handle, so reused PIDs cannot impersonate a previous target.
+  uint64_t process_creation_time() const;
 
   /// open() 时记录的目标 PID; 未打开时为 0。
   unsigned int target_pid() const { return pid_; }

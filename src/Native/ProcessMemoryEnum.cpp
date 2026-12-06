@@ -1,11 +1,13 @@
-#include "Native/ProcessMemory.h"
-#include "Native/ProcessMemoryDetail.h"
-
 #include <windows.h>
+
 #include <tlhelp32.h>
+
 #include <optional>
 #include <string>
 #include <vector>
+
+#include "Native/ProcessMemory.h"
+#include "Native/ProcessMemoryDetail.h"
 
 namespace poq {
 
@@ -31,7 +33,6 @@ std::vector<ProcessInfo> ProcessMemory::enumerate_processes(const std::string& n
       }
     } while (::Process32NextW(snap, &pe));
   }
-  ::CloseHandle(snap);
   return list;
 }
 
@@ -54,12 +55,22 @@ std::optional<std::string> poq_game_module_label(unsigned int pid) {
   return std::nullopt;
 }
 
+bool is_poq_game_executable(const std::string& name) {
+  const std::string lower_name = to_lower(name);
+  return lower_name.size() >= 7 && lower_name.compare(0, 3, "poq") == 0 &&
+         lower_name.compare(lower_name.size() - 4, 4, ".exe") == 0 &&
+         lower_name.compare(0, 9, "poqeditor") != 0;
+}
+
 }  // namespace
 
 std::vector<ProcessInfo> ProcessMemory::enumerate_poq_targets() {
   std::vector<ProcessInfo> out;
   for (const auto& p : enumerate_processes()) {
-    if (to_lower(p.name) == "poq.exe") {
+    if (p.pid == ::GetCurrentProcessId() || to_lower(p.name).compare(0, 9, "poqeditor") == 0) {
+      continue;
+    }
+    if (is_poq_game_executable(p.name)) {
       out.push_back(p);
       continue;
     }
@@ -86,22 +97,35 @@ std::vector<ModuleInfo> ProcessMemory::enumerate_modules(unsigned int pid) {
                       static_cast<uint32_t>(me.modBaseSize)});
     } while (::Module32NextW(snap, &me));
   }
-  ::CloseHandle(snap);
   return list;
 }
 
 std::optional<uintptr_t> ProcessMemory::find_module_base(unsigned int pid,
-                                                           const std::string& name) {
+                                                         const std::string& name) {
   if (name.empty()) return std::nullopt;
   std::string target = name;
   size_t slash = target.find_last_of("/\\");
   if (slash != std::string::npos) target = target.substr(slash + 1);
   target = to_lower(target);
-  for (const ModuleInfo& m : enumerate_modules(pid)) {
+  const auto modules = enumerate_modules(pid);
+  for (const ModuleInfo& m : modules) {
     std::string mn = m.name;
     size_t s2 = mn.find_last_of("/\\");
     if (s2 != std::string::npos) mn = mn.substr(s2 + 1);
     if (to_lower(mn) == target) return m.base;
+  }
+  if (target == "poq.exe") {
+    for (const ProcessInfo& process : enumerate_processes()) {
+      if (process.pid != pid || !is_poq_game_executable(process.name)) {
+        continue;
+      }
+      for (const ModuleInfo& module : modules) {
+        if (module_basename_lower(module.name) == to_lower(process.name)) {
+          return module.base;
+        }
+      }
+      break;
+    }
   }
   return std::nullopt;
 }
@@ -130,7 +154,6 @@ std::optional<std::string> ProcessMemory::find_module_path(unsigned int pid,
       }
     } while (::Module32NextW(snap, &me));
   }
-  ::CloseHandle(snap);
   return out;
 }
 

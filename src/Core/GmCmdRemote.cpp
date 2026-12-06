@@ -1,5 +1,6 @@
 // GmCmd —— 权限字段 / 远程 dispatch / wizard.lst / silent_prepare。
 #include <windows.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -14,16 +15,90 @@
 #include <set>
 #include <stdexcept>
 #include <utility>
+
 #include "Core/GmCmdInternal.h"
 
 namespace poq::gm_cmd::detail {
+
+std::recursive_mutex& command_mutex() {
+  static std::recursive_mutex mutex;
+  return mutex;
+}
+
+namespace {
+struct PendingDispatch {
+  HANDLE process = nullptr;
+  HANDLE thread = nullptr;
+  uintptr_t allocation = 0;
+};
+
+std::map<unsigned int, PendingDispatch>& pending_dispatches() {
+  static std::map<unsigned int, PendingDispatch> pending;
+  return pending;
+}
+
+void finish_previous_dispatch(Ctx& ctx) {
+  auto& pending = pending_dispatches();
+  const auto previous = pending.find(ctx.pid);
+  if (previous == pending.end()) {
+    return;
+  }
+  const auto& dispatch = previous->second;
+  if (::WaitForSingleObject(dispatch.process, 0) != WAIT_OBJECT_0) {
+    if (::WaitForSingleObject(dispatch.thread, 0) != WAIT_OBJECT_0) {
+      throw std::runtime_error("Previous GM command is still running or its state is unknown");
+    }
+    ctx.mem.free(dispatch.allocation);
+  }
+  ::CloseHandle(dispatch.thread);
+  ::CloseHandle(dispatch.process);
+  pending.erase(previous);
+}
+}  // namespace
+
+void refresh_context(Ctx& ctx) {
+  if ((ctx.ver == nullptr) || !ctx.mem.is_open() || ctx.mem.target_pid() != ctx.pid ||
+      !ctx.mem.is_process_alive()) {
+    throw std::runtime_error("GM target is no longer valid");
+  }
+  finish_previous_dispatch(ctx);
+  const auto module = ProcessMemory::find_module_base(ctx.pid, ctx.ver->mod);
+  if (!module || *module > UINT32_MAX - ctx.ver->player_ptr) {
+    throw std::runtime_error("GM version module is unavailable or not a 32-bit target");
+  }
+  ctx.rpg = *module;
+  const uint32_t pe_offset = ctx.mem.read_u_int32(ctx.rpg + 0x3C);
+  if (pe_offset > 0x100000 || ctx.mem.read_word(ctx.rpg + pe_offset + 0x18) != 0x10B) {
+    throw std::runtime_error("GM dispatch requires a PE32 target module");
+  }
+  ctx.exe = ProcessMemory::find_module_base(ctx.pid, "POQ.exe").value_or(0);
+  if (((ctx.ver->wizard != 0u) || (ctx.ver->console != 0u)) && (ctx.exe == 0u)) {
+    throw std::runtime_error("GM executable module is unavailable");
+  }
+}
+
+void require_dispatch_success(const DispatchResult& result) {
+  if (result.process_gone) {
+    throw std::runtime_error("GM target process exited");
+  }
+  if (result.timed_out) {
+    throw std::runtime_error(
+        "GM remote thread timed out; buffer retained; command outcome unknown");
+  }
+  if (result.failed) {
+    throw std::runtime_error("GM dispatch failed; command outcome unknown");
+  }
+  if (result.value == 0 || result.value == -1 || result.value == UINT32_MAX) {
+    throw std::runtime_error("GM command rejected, return=" + std::to_string(result.value));
+  }
+}
 
 struct RemoteBufGuard {
   ProcessMemory* mem = nullptr;
   uintptr_t addr = 0;
   RemoteBufGuard(ProcessMemory& m, uintptr_t a) : mem(&m), addr(a) {}
   ~RemoteBufGuard() {
-    if (addr) {
+    if (addr != 0u) {
       try {
         mem->free(addr);
       } catch (...) {
@@ -45,7 +120,7 @@ uint32_t get_level(Ctx& ctx) {
   } catch (...) {
     return 0;
   }
-  if (!obj) return 0;
+  if (obj < 0x10000 || obj > UINT32_MAX - kOffPlayerLev) return 0;
   try {
     return ctx.mem.read_u_int32(obj + kOffPlayerLev);
   } catch (...) {
@@ -60,7 +135,7 @@ bool set_level(Ctx& ctx, uint32_t lv) {
   } catch (...) {
     return false;
   }
-  if (!obj) return false;
+  if (obj < 0x10000 || obj > UINT32_MAX - kOffPlayerLev) return false;
   ctx.mem.write_u_int32(obj + kOffPlayerLev, lv);
   return true;
 }
@@ -73,11 +148,61 @@ uint32_t read_rights(Ctx& ctx) {
   }
 }
 
+void write_permissions(Ctx& ctx, uint32_t level) {
+  refresh_context(ctx);
+  ctx.mem.run_while_suspended([&] {
+    const uintptr_t player = ctx.mem.read_u_int32(ctx.rpg + ctx.ver->player_ptr);
+    if (player < 0x10000 || player > UINT32_MAX - kOffPlayerLev) {
+      throw std::runtime_error("GM player object is not ready");
+    }
+    const bool enabled = level >= 5;
+    std::vector<std::pair<uintptr_t, uint32_t>> fields{
+        {player + kOffPlayerLev, level}, {ctx.rpg + ctx.ver->user0 + ctx.ver->rights, level}};
+    if (ctx.ver->wizard != 0) {
+      fields.emplace_back(ctx.exe + ctx.ver->wizard,
+                          enabled ? static_cast<uint32_t>(ctx.rpg + ctx.ver->user0) : 0u);
+    }
+    if (ctx.ver->console != 0) {
+      fields.emplace_back(ctx.exe + ctx.ver->console, enabled ? 1u : 0u);
+    }
+    std::vector<uint32_t> originals;
+    for (const auto& field : fields) {
+      originals.push_back(ctx.mem.read_u_int32(field.first));
+    }
+    size_t attempted = 0;
+    try {
+      for (const auto& field : fields) {
+        ++attempted;
+        ctx.mem.write_u_int32(field.first, field.second);
+        if (ctx.mem.read_u_int32(field.first) != field.second) {
+          throw std::runtime_error("GM permission write verification failed");
+        }
+      }
+    } catch (const std::exception& failure) {
+      const std::string message = failure.what();
+      bool restored = true;
+      while (attempted != 0) {
+        --attempted;
+        try {
+          ctx.mem.write_u_int32(fields[attempted].first, originals[attempted]);
+          restored =
+              ctx.mem.read_u_int32(fields[attempted].first) == originals[attempted] && restored;
+        } catch (...) {
+          restored = false;
+        }
+      }
+      throw std::runtime_error(message + (restored ? "; previous permissions restored"
+                                                   : "; permission restoration incomplete"));
+    }
+  });
+}
+
 // ---------------------------------------------------------------------------
 // 远程线程直调 dispatch(token, rest)(对齐 dispatch_direct / dispatch_direct_130)
 // ---------------------------------------------------------------------------
 DispatchResult dispatch_direct(Ctx& ctx, const std::string& token, const std::string& rest,
                                int wait_ms, bool signextend) {
+  refresh_context(ctx);
   ProcessMemory& mem = ctx.mem;
   // 玩家对象未就绪 -> 硬错误(对齐 python sys.exit)
   uintptr_t player = 0;
@@ -85,7 +210,10 @@ DispatchResult dispatch_direct(Ctx& ctx, const std::string& token, const std::st
     player = mem.read_u_int32(ctx.rpg + ctx.ver->player_ptr);
   } catch (...) {
   }
-  if (!player) throw std::runtime_error("玩家对象未就绪 (读档进入游戏后再试)");
+  if (player < 0x10000 || player > UINT32_MAX - kOffPlayerLev) {
+    throw std::runtime_error("玩家对象未就绪 (读档进入游戏后再试)");
+  }
+  mem.read_u_int32(player + kOffPlayerLev);
   // cur_ptr 会陈旧(读档后玩家对象重建)或为 0,必须每次用最新玩家对象刷新,
   // 否则门卫取到失效指针 -> handler 被拒。
   mem.write_u_int32(ctx.rpg + ctx.ver->cur_ptr, static_cast<uint32_t>(player));
@@ -104,6 +232,8 @@ DispatchResult dispatch_direct(Ctx& ctx, const std::string& token, const std::st
   }
   // 计划 260929 #16: 分配即接管, 之后任何 throw 都由 guard 自动释放。
   RemoteBufGuard base_guard(mem, base);
+  if (base > UINT32_MAX - 0x1000)
+    throw std::runtime_error("GM stub allocation is outside the 32-bit target address space");
   try {
     // 计划 P1(#9): 远程缓冲是固定布局, 必须按 GBK 编码后校验边界 ——
     // UTF-8 长度 != GBK 长度, 只靠 UI 输入框长度挡不住越界(会覆盖 stub/ret_slot)。
@@ -124,11 +254,12 @@ DispatchResult dispatch_direct(Ctx& ctx, const std::string& token, const std::st
     }
     mem.write(base + kTokenOff, to_bytes(t));
     mem.write(base + kRestOff, to_bytes(r));
-    mem.write_u_int32(base + 0x400, 0);
+    constexpr uint32_t kUnwrittenResult = 0xDEADC0DE;
+    mem.write_u_int32(base + 0x400, kUnwrittenResult);
     uintptr_t stub = base + 0x200;
     uintptr_t ret_slot = base + 0x400;
     // push rest(5) -> push token(5) -> call dispatch(5, rel) ->
-    // add esp,8(3) -> mov [ret_slot],eax(5) -> ret(1)  (共 24 字节)
+    // add esp,8(3) -> mov [ret_slot],eax(5) -> ret 4(3).
     std::vector<unsigned char> code;
     code.push_back(0x68);
     append_le32(code, static_cast<uint32_t>(base + 0x40));
@@ -142,29 +273,76 @@ DispatchResult dispatch_direct(Ctx& ctx, const std::string& token, const std::st
     code.push_back(0x08);
     code.push_back(0xA3);
     append_le32(code, static_cast<uint32_t>(ret_slot));
-    code.push_back(0xC3);
-    mem.write(stub, code);
+    // LPTHREAD_START_ROUTINE is WINAPI: pop its one argument on x86.
+    code.push_back(0xC2);
+    code.push_back(0x04);
+    code.push_back(0x00);
+    mem.write_code(stub, code);
 
-    auto rr = mem.call_remote_thread_detailed(stub, wait_ms, ret_slot);
+    // Own the thread lifetime here: the shared helper terminates timed-out threads
+    // and does not distinguish WAIT_FAILED from a completed thread. Neither is safe
+    // grounds to release executable memory. A timeout here never kills game code.
+    struct HandleGuard {
+      HANDLE handle;
+      ~HandleGuard() {
+        if (handle != nullptr) {
+          ::CloseHandle(handle);
+        }
+      }
+    };
+    HandleGuard process{::OpenProcess(SYNCHRONIZE | PROCESS_CREATE_THREAD |
+                                          PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION |
+                                          PROCESS_VM_WRITE | PROCESS_VM_READ,
+                                      FALSE, ctx.pid)};
+    if (process.handle == nullptr) {
+      throw std::runtime_error("GM OpenProcess for dispatch failed");
+    }
+    FILETIME creation{}, exit{}, kernel{}, user{};
+    if (::GetProcessTimes(process.handle, &creation, &exit, &kernel, &user) == 0 ||
+        ((static_cast<uint64_t>(creation.dwHighDateTime) << 32) | creation.dwLowDateTime) !=
+            mem.process_creation_time() ||
+        !mem.is_process_alive()) {
+      throw std::runtime_error("GM target process changed before dispatch");
+    }
+    HandleGuard thread{::CreateRemoteThread(process.handle, nullptr, 0,
+                                            reinterpret_cast<LPTHREAD_START_ROUTINE>(stub), nullptr,
+                                            0, nullptr)};
+    if (thread.handle == nullptr) {
+      throw std::runtime_error("GM CreateRemoteThread failed");
+    }
+    // Retain allocation immediately after creation; restore ownership only after a
+    // positive completion signal. Exceptions and uncertain wait results cannot free it.
+    base_guard.dismiss();
+    const DWORD wait = ::WaitForSingleObject(thread.handle, static_cast<DWORD>(wait_ms));
     DispatchResult res;
-    if (!is_process_alive(ctx.pid)) {
+    if (!mem.is_process_alive()) {
       res.process_gone = true;
-    } else if (rr.status == ProcessMemory::RemoteCallStatus::kTimedOutStillRunning) {
-      // 计划 P1/P2(#8): 超时强杀后目标进程状态不可信 -> 明确标记, 提示用户重启游戏,
-      // 且**不能**释放仍可能被该线程访问的 stub/buffer(见下方 base 释放分支)。
+    } else if (wait == WAIT_TIMEOUT) {
       res.timed_out = true;
-    } else if (!rr.ok()) {
-      res.timed_out = false;
+    } else if (wait != WAIT_OBJECT_0) {
       res.failed = true;
     } else {
+      base_guard.addr = base;
       // 1.30 返回值有符号化(uint32 -> int32);steam 保留原始无符号值。
-      uint32_t u = static_cast<uint32_t>(rr.value);
-      res.value =
-          signextend ? static_cast<int64_t>(static_cast<int32_t>(u)) : static_cast<int64_t>(u);
+      try {
+        const uint32_t value = mem.read_u_int32(ret_slot);
+        DWORD exit_code = 0;
+        if (value == kUnwrittenResult || (::GetExitCodeThread(thread.handle, &exit_code) == 0) ||
+            exit_code != value) {
+          res.failed = true;
+        } else {
+          res.value = signextend ? static_cast<int64_t>(static_cast<int32_t>(value))
+                                 : static_cast<int64_t>(value);
+        }
+      } catch (...) {
+        res.failed = true;
+      }
     }
-    // 正常/失败但线程已结束: guard 析构释放远程内存(对齐 python 每次 VirtualFreeEx)。
-    // 超时强杀时**不释放** —— 线程可能仍在执行 stub 里的代码, 释放会让它跳进已释放内存。
-    if (res.timed_out) base_guard.dismiss();
+    if (!res.process_gone && wait != WAIT_OBJECT_0) {
+      pending_dispatches().emplace(ctx.pid, PendingDispatch{process.handle, thread.handle, base});
+      process.handle = nullptr;
+      thread.handle = nullptr;
+    }
     return res;
   } catch (...) {
     throw;  // base_guard 析构统一释放
@@ -172,7 +350,9 @@ DispatchResult dispatch_direct(Ctx& ctx, const std::string& token, const std::st
 }
 
 DispatchResult send_command(Ctx& ctx, const std::string& token, const std::string& rest) {
-  if (ctx.ver->is_steam) return dispatch_direct(ctx, token, rest, 3000, false);
+  if (ctx.ver->is_steam) {
+    return dispatch_direct(ctx, token, rest, 3000, false);
+  }
   return dispatch_direct(ctx, token, rest, 5000, true);
 }
 
@@ -318,20 +498,13 @@ int fix_wizard_lst(Ctx& ctx, bool verbose, std::string& log) {
 void ensure_gm(Ctx& ctx) {
   if (!is_gm_ready(ctx)) {
     // activate_gm_by_mem_write(方案A)
-    set_level(ctx, 9);
-    ctx.mem.write_u_int32(ctx.rpg + ctx.ver->user0 + ctx.ver->rights, 9);
-    if (ctx.ver->wizard)
-      ctx.mem.write_u_int32(ctx.exe + ctx.ver->wizard,
-                            static_cast<uint32_t>(ctx.rpg + ctx.ver->user0));
-    if (ctx.ver->console) ctx.mem.write_u_int32(ctx.exe + ctx.ver->console, 1);
+    write_permissions(ctx, 9);
   }
 }
 
 void silent_prepare(Ctx& ctx) {
-  try {
-    ensure_gm(ctx);
-  } catch (...) {
-  }
+  refresh_context(ctx);
+  ensure_gm(ctx);
   try {
     std::string log;
     fix_wizard_lst(ctx, false, log);

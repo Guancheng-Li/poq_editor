@@ -2,17 +2,21 @@
 // 道具 UI → ItemTabPanels.cpp；角色 UI → CharTabPanel.cpp；读写 → *TabLogic.cpp。
 
 #include <windows.h>
+
 #include <cstdio>
 #include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <string>
+
 #include "Core/GameModder.h"
 #include "Core/Json.h"
 #include "Core/JsonTemplate.h"
 #include "Native/ProcessMemory.h"
+#include "UI/ApiChar.h"
 #include "UI/App.h"
 #include "UI/AppCfgState.h"
+#include "UI/AppCharState.h"
 #include "UI/AppItemState.h"
 #include "UI/AppProcessState.h"
 
@@ -29,11 +33,6 @@ std::optional<unsigned int> try_get_selected_pid(const App& app) {
   return std::nullopt;
 }
 
-std::optional<unsigned int> find_poq_pid(const App& app) {
-  if (!app.proc().processes.empty()) return app.proc().processes.front().pid;
-  return std::nullopt;
-}
-
 // 按游戏实际加载的引擎模块自动选版本模式:EasyRPG.dll=Steam(mode1),EasyRPG116.dll=v1.30(mode0)。
 // 两版本 hook/flag 偏移不同,自动选避免用户手选错。
 static void auto_select_mode(App& app, unsigned int pid) {
@@ -42,7 +41,9 @@ static void auto_select_mode(App& app, unsigned int pid) {
     want = "mode1";
   else if (ProcessMemory::find_module_base(pid, "EasyRPG116.dll"))
     want = "mode0";
-  if (want.empty() || want == app.cfg().cfg.current_mode) return;
+  if (want.empty())
+    throw std::runtime_error("未识别游戏版本：目标进程未加载 EasyRPG.dll 或 EasyRPG116.dll。");
+  if (want == app.cfg().cfg.current_mode) return;
   app.cfg().cfg.set_current(want);
   app.modder().config() = app.cfg().cfg;
   app.cfg().basic_fields = app.cfg().cfg.current().basic_fields;
@@ -56,69 +57,42 @@ static void auto_select_mode(App& app, unsigned int pid) {
 }
 
 void on_init(App& app) {
-  auto pid = try_get_selected_pid(app);
+  const auto pid = try_get_selected_pid(app);
   if (!pid) {
     app.set_status("请先选择一个进程。");
     return;
   }
-  auto_select_mode(app, *pid);  // 按引擎模块自动选 steam / v1.30
-  bool restarted = false;
-  uintptr_t ptr = 0;
+  if (!release_character_locks(app)) {
+    return;
+  }
+  app.char_state().clear_memory_targets();
+  app.item().loaded_target.reset();
+  app.item().clear_current_snapshot();
+  app.item().raw_addr[0] = '\0';
   try {
-    try {
-      ptr = app.modder().initialize(*pid);
-    } catch (const std::exception& ex) {
-      // 游戏可能已重启,选中 PID 失效:刷新进程列表后按名重试一次
-      if (std::string(ex.what()).find("OpenProcess") == std::string::npos) throw;
-      app.refresh_processes();
-      auto new_pid = find_poq_pid(app);
-      if (!new_pid || *new_pid == *pid) throw;
-      pid = new_pid;
-      for (size_t i = 0; i < app.proc().processes.size(); ++i)
-        if (app.proc().processes[i].pid == *new_pid) {
-          app.proc().proc_selected = static_cast<int>(i);
-          break;
-        }
-      auto_select_mode(app, *new_pid);  // 重启后按新进程引擎模块重选版本
-      ptr = app.modder().initialize(*pid);
-      restarted = true;
-    }
-    uintptr_t slot = app.modder().cur_item_slot_addr();
-    std::snprintf(app.item().raw_addr, sizeof(app.item().raw_addr), "0x%s", hex8(slot).c_str());
-    const bool dbg = !app.hidden;
-    std::string prefix = restarted ? "检测到游戏重启,已自动重新选择进程。" : "";
-    const bool injected = app.modder().is_injected();
-    if (dbg) {
-      std::string base_info = "hook模块=" + app.cfg().cfg.current().hook.module + " hook@0x" +
-                              hex8(app.modder().hook_addr()) + " cur_item槽=0x" + hex8(slot);
-      if (!injected) {
-        app.set_status(prefix + "初始化成功(注入失败,道具修改不可用)。请重新初始化。" + base_info);
-      } else if (ptr == 0 || ptr == 0xFFFFFFFF) {
-        app.set_status(prefix +
-                       "初始化成功(已注入)。当前无手持物品,请在游戏中拾起物品后点\"读取属性\"。" +
-                       base_info);
-      } else {
-        app.set_status(prefix + "初始化成功(已注入)。手持物品指针 = 0x" + hex8(ptr) + base_info);
-      }
-    } else {
-      if (!injected) {
-        app.set_status(prefix + "初始化成功(注入失败,道具修改不可用)。请重新初始化。");
-      } else if (ptr == 0 || ptr == 0xFFFFFFFF) {
-        app.set_status(prefix +
-                       "初始化成功(已注入)。当前无手持物品,请在游戏中拾起物品后点\"读取属性\"。");
-      } else {
-        app.set_status(prefix + "初始化成功(已注入)。");
-      }
-    }
-    // 初始化后自动加载角色属性(对齐 Python _on_init)
-    try {
-      on_char_read(app);
-    } catch (...) {
-    }
+    auto_select_mode(app, *pid);  // 按选中进程的引擎模块自动选 steam / v1.30
+    app.modder().initialize(*pid);
   } catch (const std::exception& ex) {
     std::string msg = sanitize(ex.what(), !app.hidden);
+    if (std::string(ex.what()).find("OpenProcess") != std::string::npos) {
+      app.refresh_processes();
+      app.proc().proc_selected = -1;
+      msg += "。请选择目标游戏进程后重新初始化。";
+    }
     msg_box("初始化失败", msg, MB_ICONERROR);
     app.set_status("初始化失败:" + msg);
+    return;
+  }
+  // Character initialization remains usable if item preparation fails.
+  on_char_read(app);
+  try {
+    // 旧版内存修改器方案：必须初始化时装好物品钩子，保持先拿起、后读取的流程，不得改动。
+    app.modder().begin_item_capture();
+    app.set_status("初始化成功。请在游戏中拿起物品并保持在光标上, 再切出点击读取属性。" +
+                   app.char_state().char_status);
+  } catch (const std::exception& ex) {
+    app.set_status("人物连接成功, 道具事件准备失败:" + sanitize(ex.what(), !app.hidden));
+    msg_box("道具捕获未就绪", sanitize(ex.what(), !app.hidden), MB_ICONWARNING);
   }
 }
 

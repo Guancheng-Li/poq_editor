@@ -1,82 +1,222 @@
-// 角色 Tab —— 全局属性 + 角色字段网格 UI。
+// Memory character tab: attribute, current value and editable replacement.
 
-#include <cstdio>
+#include <algorithm>
+#include <cfloat>
 #include <string>
 #include <vector>
+
 #include "imgui.h"
+
 #include "Core/Characters.h"
+#include "UI/ApiChar.h"
 #include "UI/App.h"
 #include "UI/AppCharState.h"
+#include "UI/NumericInput.h"
 
 namespace poq {
 
-void render_char_tab(App& app) {
-  // ---- 全局属性(队伍共享,置顶)----
-  ImGui::TextUnformatted("全局属性");
-  ImGui::Separator();
-  ImGui::TextUnformatted("金钱:");
-  ImGui::SameLine();
-  ImGui::SetNextItemWidth(140);
-  ImGui::InputText("##money", app.char_state().money_buf, sizeof(app.char_state().money_buf));
-  ImGui::SameLine();
-  if (ImGui::Button("修改金钱")) on_money_apply(app);
-  ImGui::SameLine();
-  bool inv = app.char_state().ck_invincible;
-  if (ImGui::Checkbox("无敌模式", &inv)) {
-    app.char_state().ck_invincible = inv;
-    on_invincible_toggled(app, inv);
-  }
-  ImGui::SameLine();
-  bool kill = app.char_state().ck_kill;
-  if (ImGui::Checkbox("一击必杀", &kill)) {
-    app.char_state().ck_kill = kill;
-    on_kill_toggled(app, kill);
-  }
+namespace {
 
-  // ---- 角色选择 + 读取/保存 ----
-  ImGui::Separator();
-  ImGui::TextUnformatted("角色:");
-  ImGui::SameLine();
-  std::vector<std::string> char_labels;
-  for (size_t i = 0; i < app.char_state().char_names.size(); ++i) {
-    // 下拉格式 = "角色N-职业-名字"(前缀"角色N-" + 前面角色类型,后面角色名字)
-    auto it = known_members().find(app.char_state().char_names[i]);
-    std::string cls = (it != known_members().end()) ? it->second + "-" : "";
-    char_labels.push_back("角色" + std::to_string(i + 1) + "-" + cls +
-                          app.char_state().char_names[i]);
+std::string format_current_value(const CharFieldCfg& field, const CharValue& value) {
+  if (field.kind == CharKind::StringPtr) {
+    return value.str.empty() ? "（空）" : value.str;
   }
-  std::vector<const char*> char_items;
-  for (const auto& l : char_labels) char_items.push_back(l.c_str());
-  int csel = app.char_state().char_selected;
-  ImGui::SetNextItemWidth(220);
-  if (ImGui::Combo("##char", &csel, char_items.data(), static_cast<int>(char_items.size()))) {
-    if (csel != app.char_state().char_selected && csel >= 0 &&
-        static_cast<size_t>(csel) < app.char_state().char_names.size()) {
-      app.char_state().char_selected = csel;
-      rebuild_char_widgets(app);
+  if (field.kind == CharKind::Pair) {
+    return std::to_string(value.lo) + " / " + std::to_string(value.hi);
+  }
+  if (field.kind == CharKind::Enum) {
+    const auto label = field.enum_map.find(value.lo);
+    if (label != field.enum_map.end()) {
+      return label->second + "（" + std::to_string(value.lo) + "）";
     }
   }
+  return std::to_string(value.lo);
+}
+
+void render_character_editor(CharWidget& widget, const CharFieldCfg& field,
+                             EnumComboOptions& enum_options) {
+  ImGui::SetNextItemWidth(-FLT_MIN);
+  if (field.kind == CharKind::StringPtr) {
+    ImGui::InputText("##value", widget.strbuf, sizeof(widget.strbuf));
+  } else if (field.kind == CharKind::Enum) {
+    int selected = enum_options.index_of(widget.intval);
+    if (ImGui::Combo("##value", &selected, EnumComboOptions::label_at, &enum_options,
+                     static_cast<int>(enum_options.labels.size())) &&
+        selected >= 0) {
+      widget.intval = enum_options.values[static_cast<size_t>(selected)];
+    }
+  } else if (field.kind == CharKind::Pair) {
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float separator_width = ImGui::CalcTextSize("/").x;
+    const float input_width =
+        (ImGui::GetContentRegionAvail().x - separator_width - spacing * 2) * 0.5f;
+    const float minimum_input_width =
+        ImGui::CalcTextSize("000000").x + ImGui::GetStyle().FramePadding.x * 2 +
+        (ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x) * 2;
+    const bool inline_pair = input_width >= minimum_input_width;
+    ImGui::SetNextItemWidth(inline_pair ? input_width : -FLT_MIN);
+    ImGui::InputInt("##lower", &widget.pair_lo, 1, 100);
+    if (inline_pair) {
+      ImGui::SameLine();
+      ImGui::TextUnformatted("/");
+      ImGui::SameLine();
+    }
+    ImGui::SetNextItemWidth(inline_pair ? input_width : -FLT_MIN);
+    ImGui::InputInt("##upper", &widget.pair_hi, 1, 100);
+  } else {
+    ImGui::InputInt("##value", &widget.intval, 1, 100);
+  }
+}
+
+void render_money_row(AppCharState& state) {
+  ImGui::TableNextRow();
+  ImGui::TableNextColumn();
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted("金钱（扶苏）");
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip("使用上方“修改金钱”单独保存，不随当前选择的角色改变。");
+  }
+  ImGui::TableNextColumn();
+  ImGui::AlignTextToFramePadding();
+  if (state.money_loaded) {
+    ImGui::Text("%d", state.money_current_value);
+  } else {
+    ImGui::TextDisabled("未读取");
+  }
+  ImGui::TableNextColumn();
+  if (state.money_loaded) {
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    input_integer_text("##money", state.money_buf, sizeof(state.money_buf), 0, 99999999,
+                       state.money_current_value);
+  } else {
+    ImGui::TextDisabled("未读取");
+  }
+}
+
+void render_character_row(App& app, size_t field_index, EnumComboOptions& enum_options) {
+  auto& state = app.char_state();
+  const auto& field = char_fields()[field_index];
+  const auto current = state.current_values.find(field.label);
+  const bool loaded = field_index < state.char_widgets.size() &&
+                      state.char_widgets[field_index].loaded &&
+                      current != state.current_values.end();
+  ImGui::PushID(static_cast<int>(field_index));
+  ImGui::TableNextRow();
+  ImGui::TableNextColumn();
+  ImGui::AlignTextToFramePadding();
+  std::string label = field.label;
+  if (field.label == "姓名" || field.label == "别名" || field.label == "职业" ||
+      field.label == "性别") {
+    label += "（谨慎修改）";
+  }
+  if (field.kind == CharKind::Pair) {
+    label += field.label == "生命" || field.label == "精气" ? "（当前 / 上限）"
+             : field.label == "经验"                        ? "（当前 / 升级）"
+                                                            : "（下限 / 上限）";
+  }
+  ImGui::TextUnformatted(label.c_str());
+  if (field.hint && ImGui::IsItemHovered()) {
+    ImGui::SetTooltip("%s", field.hint->c_str());
+  }
+  ImGui::TableNextColumn();
+  ImGui::AlignTextToFramePadding();
+  if (loaded) {
+    const auto text = format_current_value(field, current->second);
+    ImGui::TextUnformatted(text.c_str());
+  } else {
+    ImGui::TextDisabled(state.char_addrs.empty() ? "未读取" : "读取失败");
+  }
+  ImGui::TableNextColumn();
+  if (!loaded) {
+    ImGui::TextDisabled("未读取");
+  } else if (!field.writable) {
+    ImGui::TextDisabled("只读");
+  } else {
+    const bool locked = !is_char_field_editable(app, field);
+    ImGui::BeginDisabled(locked);
+    render_character_editor(state.char_widgets[field_index], field, enum_options);
+    ImGui::EndDisabled();
+    if (locked && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+      ImGui::SetTooltip("该属性由模式锁定或正在等待恢复原值。");
+    }
+  }
+  ImGui::PopID();
+}
+
+}  // namespace
+
+void render_char_tab(App& app) {
+  auto& state = app.char_state();
+  ImGui::TextUnformatted("角色:");
   ImGui::SameLine();
-  if (ImGui::Button("读取属性")) on_char_read(app);
+  const auto& member_labels = state.char_labels;
+  const bool selection_valid =
+      state.char_selected >= 0 && static_cast<size_t>(state.char_selected) < member_labels.size();
+  const char* preview = selection_valid
+                            ? member_labels[static_cast<size_t>(state.char_selected)].c_str()
+                            : "（未读取）";
+  ImGui::SetNextItemWidth(320);
+  ImGui::BeginDisabled(member_labels.empty());
+  if (ImGui::BeginCombo("##char", preview)) {
+    for (size_t member_index = 0; member_index < member_labels.size(); ++member_index) {
+      ImGui::PushID(static_cast<int>(member_index));
+      const bool selected = state.char_selected == static_cast<int>(member_index);
+      if (ImGui::Selectable(member_labels[member_index].c_str(), selected) && !selected) {
+        state.char_selected = static_cast<int>(member_index);
+        rebuild_char_widgets(app);
+      }
+      ImGui::PopID();
+    }
+    ImGui::EndCombo();
+  }
+  ImGui::EndDisabled();
   ImGui::SameLine();
-  if (ImGui::Button("保存属性")) on_char_save(app);
-  ImGui::SameLine();
-  bool filter_on = app.char_state().char_filter;
-  if (ImGui::Checkbox("角色属性校验过滤", &filter_on)) {
-    if (!filter_on) app.char_state().char_filter_warn = true;
-    app.char_state().char_filter = filter_on;
+  if (ImGui::Button("读取属性")) {
+    on_char_read(app);
   }
   ImGui::SameLine();
-  ImGui::TextDisabled("%s", app.char_state().char_status.c_str());
-  if (!app.hidden && !app.char_state().char_slot_probe.empty()) {
-    ImGui::TextDisabled("槽位探测:");
-    for (size_t i = 0; i < app.char_state().char_slot_probe.size(); ++i) {
-      ImGui::TextDisabled("  槽%zu=%s", i + 1, app.char_state().char_slot_probe[i].c_str());
+  ImGui::BeginDisabled(!selection_valid || state.current_values.empty());
+  if (ImGui::Button("保存属性")) {
+    on_char_save(app);
+  }
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  bool filter_on = state.char_filter;
+  if (ImGui::Checkbox("角色属性校验过滤", &filter_on)) {
+    if (!filter_on) {
+      state.char_filter_warn = true;
+    }
+    state.char_filter = filter_on;
+  }
+
+  ImGui::BeginDisabled(!state.money_loaded);
+  if (ImGui::Button("修改金钱")) {
+    on_money_apply(app);
+  }
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  bool invincible = state.ck_invincible;
+  if (ImGui::Checkbox("无敌模式", &invincible)) {
+    state.ck_invincible = invincible;
+    on_invincible_toggled(app, invincible);
+  }
+  ImGui::SameLine();
+  bool instant_kill = state.ck_kill;
+  if (ImGui::Checkbox("一击必杀", &instant_kill)) {
+    state.ck_kill = instant_kill;
+    on_kill_toggled(app, instant_kill);
+  }
+  if (!state.char_status.empty()) {
+    ImGui::TextWrapped("%s", state.char_status.c_str());
+  }
+  if (!app.hidden && !state.char_slot_probe.empty() && ImGui::CollapsingHeader("槽位探测")) {
+    for (size_t slot_index = 0; slot_index < state.char_slot_probe.size(); ++slot_index) {
+      ImGui::TextDisabled("槽%zu=%s", slot_index + 1, state.char_slot_probe[slot_index].c_str());
     }
   }
   // 关闭"角色属性校验过滤"时的警告弹窗(居中、不可移动)
-  if (app.char_state().char_filter_warn) {
-    app.char_state().char_filter_warn = false;
+  if (state.char_filter_warn) {
+    state.char_filter_warn = false;
     ImGui::OpenPopup("警告##charfilter");
   }
   ImGui::SetNextWindowSize(ImVec2(460, 170), ImGuiCond_Appearing);
@@ -90,121 +230,67 @@ void render_char_tab(App& app) {
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 20);
     ImGui::TextWrapped("如果取消校验过滤，可能识别出其他角色，请谨慎修改！");
     ImGui::Spacing();
-    const float btn_w = 120;
-    ImGui::SetCursorPosX((ImGui::GetWindowSize().x - btn_w) * 0.5f);
+    const float button_width = 120;
+    ImGui::SetCursorPosX((ImGui::GetWindowSize().x - button_width) * 0.5f);
     ImGui::SetCursorPosY(ImGui::GetWindowSize().y - 40);
-    if (ImGui::Button("确认", ImVec2(btn_w, 0))) ImGui::CloseCurrentPopup();
+    if (ImGui::Button("确认", ImVec2(button_width, 0))) {
+      ImGui::CloseCurrentPopup();
+    }
     ImGui::EndPopup();
   }
 
   ImGui::Separator();
 
-  // ---- 字段网格(task6 指定排列:3 列行 + 2 列行)----
-  // 每格 = {字段名, 宽度权重}。权重用于让"经验"占两格宽(它是成对字段、渲染成两个输入框)。
-  struct CharCol {
-    const char* label;
-    int w;
-  };
-  static const CharCol kLayout[][3] = {
-      {{"姓名", 1}, {"别名", 1}, {"职业", 1}},
-      {{"年龄", 1}, {"性别", 1}, {"等级", 1}},
-      {{"移动速度", 1}, {"视野（迷雾去除）", 1}, {nullptr, 0}},  // 2026-10-17 新增: 独立行
-      {{"经验", 2}, {"声望", 1}, {nullptr, 0}},
-      {{"生命", 1}, {"精气", 1}, {nullptr, 0}},
-      {{"力量", 1}, {"体质", 1}, {nullptr, 0}},
-      {{"敏捷", 1}, {"悟性", 1}, {nullptr, 0}},
-      {{"魅力", 1}, {"智慧", 1}, {nullptr, 0}},
-      {{"普通攻击", 1}, {"普通防御", 1}, {nullptr, 0}},
-      {{"金攻击", 1}, {"金防御", 1}, {nullptr, 0}},
-      {{"木攻击", 1}, {"木防御", 1}, {nullptr, 0}},
-      {{"水攻击", 1}, {"水防御", 1}, {nullptr, 0}},
-      {{"火攻击", 1}, {"火防御", 1}, {nullptr, 0}},
-      {{"土攻击", 1}, {"土防御", 1}, {nullptr, 0}},
-      {{"命中率", 1}, {"闪避率", 1}, {nullptr, 0}},  // 命中率/闪避率 左右对调
-      {{"剩余属性点", 1}, {"剩余技能点", 1}, {nullptr, 0}},
-  };
-  static std::vector<EnumComboOptions> enum_options = [] {
+  static std::vector<EnumComboOptions> field_options = [] {
     const auto& fields = char_fields();
     std::vector<EnumComboOptions> options(fields.size());
-    for (size_t i = 0; i < fields.size(); ++i)
-      if (fields[i].kind == CharKind::Enum) options[i].build(fields[i].enum_map, true);
+    for (size_t field_index = 0; field_index < fields.size(); ++field_index) {
+      if (fields[field_index].kind == CharKind::Enum) {
+        options[field_index].build(fields[field_index].enum_map, true);
+      }
+    }
     return options;
   }();
 
-  // 渲染一个字段(标签在上,输入框在下,填满列宽;pair 两个输入框 + "/")。
-  auto render_field = [&](const char* label) {
-    int idx = find_char_field(label);
-    if (idx < 0) {
-      ImGui::TextDisabled("%s(未定义)", label);
-      return;
-    }
-    const auto& f = char_fields()[static_cast<size_t>(idx)];
-    CharWidget& w = app.char_state().char_widgets[static_cast<size_t>(idx)];
-    if (!f.writable) {
-      ImGui::TextDisabled("%s(只读)", label);
-      return;
-    }
-    if (!w.loaded) {
-      ImGui::TextDisabled("%s(读取失败)", label);
-      return;
-    }
-    bool disabled = app.char_state().char_addrs.empty() || !is_char_field_editable(app, f);
-    ImGui::TextUnformatted(label);
-    ImGui::BeginDisabled(disabled);
-    std::string id = "##ch" + std::to_string(idx);
-    if (f.kind == CharKind::StringPtr) {
-      ImGui::SetNextItemWidth(-FLT_MIN);
-      ImGui::InputText(id.c_str(), w.strbuf, sizeof(w.strbuf));
-    } else if (f.kind == CharKind::Enum) {
-      auto& options = enum_options[static_cast<size_t>(idx)];
-      int cur = options.index_of(w.intval);
-      ImGui::SetNextItemWidth(-FLT_MIN);
-      if (ImGui::Combo(id.c_str(), &cur, EnumComboOptions::label_at, &options,
-                       static_cast<int>(options.labels.size()))) {
-        if (cur >= 0) w.intval = options.values[static_cast<size_t>(cur)];
+  const float footer_height =
+      ImGui::GetTextLineHeightWithSpacing() * 3 + ImGui::GetStyle().ItemSpacing.y * 2;
+  const float table_height =
+      (std::max)(ImGui::GetFrameHeight() * 4, ImGui::GetContentRegionAvail().y - footer_height);
+  const ImGuiTableFlags table_flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable |
+                                      ImGuiTableFlags_SizingStretchProp;
+  if (ImGui::BeginTable("character_attributes", 3, table_flags, ImVec2(-FLT_MIN, table_height))) {
+    ImGui::TableSetupColumn("属性", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 13);
+    ImGui::TableSetupColumn("当前属性值", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("目标属性值", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableHeadersRow();
+    ImGui::PushID(state.active_widget_member.c_str());
+    ImGui::PushID(std::to_string(state.read_generation).c_str());
+    render_money_row(state);
+    for (size_t field_index = 0; field_index < char_fields().size(); ++field_index) {
+      const auto& label = char_fields()[field_index].label;
+      if (label == "剩余属性点" || label == "剩余技能点") {
+        continue;
       }
-    } else if (f.kind == CharKind::Pair) {
-      float avail = ImGui::GetContentRegionAvail().x;
-      float slash = ImGui::CalcTextSize("/").x + ImGui::GetStyle().ItemSpacing.x;
-      float each = (avail - slash) * 0.5f;
-      if (each < 30.0f) each = 30.0f;
-      ImGui::SetNextItemWidth(each);
-      ImGui::InputInt(("##chl" + std::to_string(idx)).c_str(), &w.pair_lo, 0, 0);
-      ImGui::SameLine(0, 0);
-      ImGui::TextUnformatted("/");
-      ImGui::SameLine(0, 0);
-      ImGui::SetNextItemWidth(each);
-      ImGui::InputInt(("##chh" + std::to_string(idx)).c_str(), &w.pair_hi, 0, 0);
-    } else {
-      ImGui::SetNextItemWidth(-FLT_MIN);
-      ImGui::InputInt(id.c_str(), &w.intval, 0, 0);
-    }
-    ImGui::EndDisabled();
-    if (f.hint) ImGui::TextDisabled("%s", f.hint->c_str());
-  };
-
-  float grid_h = ImGui::GetContentRegionAvail().y;
-  if (grid_h < 80.0f) grid_h = 80.0f;
-  ImGui::BeginChild("charfields", ImVec2(-FLT_MIN, grid_h), ImGuiChildFlags_None,
-                    ImGuiWindowFlags_None);
-  for (size_t r = 0; r < sizeof(kLayout) / sizeof(kLayout[0]); ++r) {
-    int ncols = kLayout[r][2].label ? 3 : 2;
-    char tid[32];
-    std::snprintf(tid, sizeof(tid), "charrow%zu", r);
-    if (ImGui::BeginTable(tid, ncols)) {
-      for (int c = 0; c < ncols; ++c)
-        ImGui::TableSetupColumn(nullptr, ImGuiTableColumnFlags_WidthStretch,
-                                static_cast<float>(kLayout[r][c].w));
-      ImGui::TableNextRow();
-      for (int c = 0; c < ncols; ++c) {
-        if (ImGui::TableSetColumnIndex(c)) render_field(kLayout[r][c].label);
+      render_character_row(app, field_index, field_options[field_index]);
+      if (label == "智慧") {
+        for (const char* points_label : {"剩余属性点", "剩余技能点"}) {
+          const int points_index = find_char_field(points_label);
+          if (points_index >= 0) {
+            const auto points_field = static_cast<size_t>(points_index);
+            render_character_row(app, points_field, field_options[points_field]);
+          }
+        }
       }
-      ImGui::EndTable();
     }
+    ImGui::PopID();
+    ImGui::PopID();
+    ImGui::EndTable();
   }
-  // 2026-10-17 实测: 视野(+0x198)/移动速度(+0x190) 直写都安全, 但游戏只在换图/
-  // 进图时读取 —— 提示用户生效时机, 免得以为没生效反复改。
-  ImGui::TextDisabled("视野/移动速度改写换图/读档后生效。");
-  ImGui::EndChild();
+  ImGui::TextDisabled(
+      "当前属性值为最近一次读取的快照，保存不刷新；点击“读取属性”查看写入结果。金钱单独保存。");
+  ImGui::TextDisabled("姓名、别名新文本不得超过当前字符串的 GBK 字节数，且最多 50 个 UTF-8 字节。");
+  ImGui::TextDisabled("移动速度、视野修改后需切换场景或读档生效。");
 }
 }  // namespace poq

@@ -1,0 +1,6 @@
+// Built-in GAM catalogs; the installed editor reads these from its own executable.
+#include "src/Core/CatalogResourceIds.h"
+
+POQ_GAM_CATALOG_RESOURCE_ID RCDATA "data\\gam_catalog.bin"
+POQ_SCENE_CATALOG_RESOURCE_ID RCDATA "data\\scene_catalog.bin"
+POQ_ITEM_NAMES_RESOURCE_ID RCDATA "data\\item_names.bin"

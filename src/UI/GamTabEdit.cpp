@@ -3,16 +3,13 @@
 #include "UI/UiTabCommon.h"
 
 namespace poq {
-static void gam_load_g_info_rows(App& app, poq::GamItem& it) {
-  app.gam().gam_grows.clear();
-  it.parse_g_info_rows(app.gam().gam_grows);
-  app.gam().gam_grow_sel.assign(app.gam().gam_grows.size(), 0);  // 勾选状态随行数重置
-  app.gam().gam_gheader = it.get_g_info_header();
-  // 记下"装载时的装配结果"。游戏写的文本有些行尾没空格, 而 build_g_info_text 一律补一个,
-  // 所以直接比对原文会误判成"改过"; 用装载时装配的结果做基准, 才能区分出真正的用户编辑。
-  app.gam().gam_gtext_loaded.clear();
-  poq::GamItem::build_g_info_text(app.gam().gam_gheader, app.gam().gam_grows,
-                                  app.gam().gam_gtext_loaded);
+// 词条表装载: 直接拿物品末尾的 44 字节节点链(G_Info 只是它的文本渲染, 不参与编辑)。
+// 同 ID 的多个节点各自成行, 保持原次序与系数, 不合并成一行。
+static void gam_load_nodes(App& app, poq::GamItem& it) {
+  app.gam().gam_nodes = it.affixes;
+  app.gam().gam_grow_sel.assign(app.gam().gam_nodes.size(), 0);
+  app.gam().gam_nodes_dirty = false;
+  app.gam().gam_gtext_seen = it.get_g_info();  // 仅用于保存后核对内容未被改写
 }
 
 void render_gam_edit(App& app) {
@@ -43,9 +40,9 @@ void render_gam_edit(App& app) {
   if (app.gam().gam_edit_loaded_item != app.gam().gam_sel_item) {
     if (app.gam().gam_edit_loaded_item >= 0 &&
         app.gam().gam_edit_loaded_item < static_cast<int>(app.gam().gam_file.items.size()))
-      gam_commit_g_info(
+      gam_commit_nodes(
           app, app.gam().gam_file.items[static_cast<size_t>(app.gam().gam_edit_loaded_item)]);
-    gam_load_g_info_rows(app, it);
+    gam_load_nodes(app, it);
     std::snprintf(app.gam().gam_alias_buf, sizeof(app.gam().gam_alias_buf), "%s", it.alias.c_str());
     std::snprintf(app.gam().gam_name_buf, sizeof(app.gam().gam_name_buf), "%s",
                   poq::gbk_to_utf8(it.name).c_str());
@@ -114,132 +111,147 @@ void render_gam_edit(App& app) {
     ImGui::EndTable();
   }
   ImGui::Separator();
-  // 词条: 一行一个属性(隐藏模板头), 保存时装配回 G_Info
-  ImGui::TextUnformatted("词条（一行一个属性，保存时装配）：");
-  const char* color_items[] = {"白色", "蓝色(K)", "亮蓝色(C,激活隐藏)", "金色(Z)",
-                               "暗蓝色(H,未激活隐藏)"};
-  const char color_letters[] = {0, 'K', 'C', 'Z', 'H'};
+  // 词条表的数据源是物品末尾的数值节点, 不是 G_Info 文本:
+  // 同 ID 的多个节点各占一行(不合并), 顺序、颜色、激活、系数都按原节点显示。
+  ImGui::TextUnformatted("词条（一行一个数值节点，同 ID 不合并）：");
+  // 颜色 + 激活的六项文案与转换集中在 UiAffixColor(与内存/USE 道具页同源)。
+  // 属性名下拉: 直接按节点 id 查 ItemData 表(显示 "29：普通攻击")。
+  const std::vector<uint32_t>& attr_ids = []() -> const std::vector<uint32_t>& {
+    static const std::vector<uint32_t> ids = [] {
+      std::vector<uint32_t> values;
+      for (const auto& kv : ItemData::attr_names()) values.push_back(kv.first);
+      return values;
+    }();
+    return ids;
+  }();
+  const std::vector<const char*>& attr_labels = []() -> const std::vector<const char*>& {
+    static const std::vector<std::string> storage = [] {
+      std::vector<std::string> values;
+      for (const auto& kv : ItemData::attr_names())
+        values.push_back(ItemData::attr_display(kv.first));
+      return values;
+    }();
+    static const std::vector<const char*> labels = [] {
+      std::vector<const char*> values;
+      for (const std::string& text : storage) values.push_back(text.c_str());
+      return values;
+    }();
+    return labels;
+  }();
+  static const std::vector<std::string>& pct_list = ItemData::percent_display_list_ref();
+  static std::vector<const char*> pct_c;
+  if (pct_c.empty())
+    for (auto& t : pct_list) pct_c.push_back(t.c_str());
   if (ImGui::BeginTable("grows", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
     // 列顺序与"道具修改"一致: 选择 / 属性名 / 属性颜色 / 类型 / 属性值
     ImGui::TableSetupColumn("选择", ImGuiTableColumnFlags_WidthFixed, 40.0f);
-    ImGui::TableSetupColumn("属性名", ImGuiTableColumnFlags_WidthFixed, 160.0f);
-    ImGui::TableSetupColumn("属性颜色", ImGuiTableColumnFlags_WidthFixed, 130.0f);
+    ImGui::TableSetupColumn("属性名", ImGuiTableColumnFlags_WidthFixed, 180.0f);
+    ImGui::TableSetupColumn("属性颜色", ImGuiTableColumnFlags_WidthFixed, 150.0f);
     ImGui::TableSetupColumn("类型", ImGuiTableColumnFlags_WidthFixed, 80.0f);
     ImGui::TableSetupColumn("属性值", ImGuiTableColumnFlags_WidthStretch, 0.0f);
     ImGui::TableHeadersRow();
-    // 属性名下拉(显示同"道具修改"如 "29：普通攻击"); 用纯名别名映射匹配 G_Info 名
-    const auto& s_disp = ItemData::attr_display_list_ref();
-    static const std::vector<std::string> s_bare = [&] {
-      std::vector<std::string> bare;
-      bare.reserve(s_disp.size());
-      for (const auto& d : s_disp) bare.push_back(attr_bare_name_u8(d));
-      return bare;
-    }();
-    // 与原来的从头线性查找相同:重名时保留第一个下标。
-    static const std::unordered_map<std::string, int> s_ginfo_index = [&] {
-      std::unordered_map<std::string, int> index;
-      index.reserve(s_bare.size());
-      for (size_t k = 0; k < s_bare.size(); ++k)
-        index.emplace(attr_g_info_alias_u8(s_bare[k]), static_cast<int>(k));
-      return index;
-    }();
-    static const std::vector<const char*> s_disp_c = [&] {
-      std::vector<const char*> ptrs;
-      ptrs.reserve(s_disp.size());
-      for (const auto& d : s_disp) ptrs.push_back(d.c_str());
-      return ptrs;
-    }();
-    // 存档中的 GAM 专有名字仍在下拉框原名置顶, 保持旧交互。
-    static const std::vector<std::string>& pct_list = ItemData::percent_display_list_ref();
-    static std::vector<const char*> pct_c;
-    if (pct_c.empty())
-      for (auto& t : pct_list) pct_c.push_back(t.c_str());
-    for (int i = 0; i < static_cast<int>(app.gam().gam_grows.size()); ++i) {
-      auto& r = app.gam().gam_grows[static_cast<size_t>(i)];
+    for (int i = 0; i < static_cast<int>(app.gam().gam_nodes.size()); ++i) {
+      auto& node = app.gam().gam_nodes[static_cast<size_t>(i)];
       ImGui::PushID(i);
       ImGui::TableNextRow();
       if (ImGui::TableSetColumnIndex(0)) {
-        bool bsel = (i < static_cast<int>(app.gam().gam_grow_sel.size())) &&
-                    app.gam().gam_grow_sel[static_cast<size_t>(i)];
-        if (ImGui::Checkbox("##sel", &bsel) && i < static_cast<int>(app.gam().gam_grow_sel.size()))
-          app.gam().gam_grow_sel[static_cast<size_t>(i)] = bsel ? 1 : 0;
+        bool selected = (i < static_cast<int>(app.gam().gam_grow_sel.size())) &&
+                        app.gam().gam_grow_sel[static_cast<size_t>(i)];
+        if (ImGui::Checkbox("##sel", &selected) &&
+            i < static_cast<int>(app.gam().gam_grow_sel.size())) {
+          app.gam().gam_grow_sel[static_cast<size_t>(i)] = selected ? 1 : 0;
+        }
       }
       if (ImGui::TableSetColumnIndex(1)) {
-        std::string name_u = poq::gbk_to_utf8(r.name);
-        int cur = -1;
-        auto found = s_ginfo_index.find(name_u);
-        if (found != s_ginfo_index.end()) cur = found->second;
-        std::vector<const char*> nc;
-        std::string custom;
-        int base = 0;
-        if (cur < 0) {  // 未匹配: 原名置顶, 不显示为空
-          custom = name_u.empty() ? "（空）" : name_u;
-          nc.reserve(s_disp_c.size() + 1);
-          nc.push_back(custom.c_str());
-          nc.insert(nc.end(), s_disp_c.begin(), s_disp_c.end());
-          base = 1;
-          cur = 0;
+        int current = -1;
+        for (size_t k = 0; k < attr_ids.size(); ++k) {
+          if (attr_ids[k] == static_cast<uint32_t>(node.id)) {
+            current = static_cast<int>(k);
+            break;
+          }
+        }
+        std::vector<const char*> with_custom;
+        std::string custom_text;
+        int custom_base = 0;
+        if (current < 0) {
+          // 表里没有这个 id: 按原始十六进制 ID 置顶显示, 保存时原样保留。
+          custom_text = ItemData::attr_display(static_cast<uint32_t>(node.id));
+          with_custom.reserve(attr_labels.size() + 1);
+          with_custom.push_back(custom_text.c_str());
+          with_custom.insert(with_custom.end(), attr_labels.begin(), attr_labels.end());
+          custom_base = 1;
+          current = 0;
         }
         ImGui::SetNextItemWidth(-FLT_MIN);
-        const auto& choices = base ? nc : s_disp_c;
-        if (ImGui::Combo("##nm", &cur, choices.data(), static_cast<int>(choices.size()))) {
-          int si = cur - base;
-          if (si >= 0 && si < static_cast<int>(s_bare.size()))
-            // 写 G_Info 名字(如 普通攻击力), 不是道具修改的名字(普通攻击)
-            r.name = poq::utf8_to_gbk(attr_g_info_alias_u8(s_bare[static_cast<size_t>(si)]));
+        const auto& choices = custom_base ? with_custom : attr_labels;
+        if (ImGui::Combo("##nm", &current, choices.data(), static_cast<int>(choices.size()))) {
+          const int picked = current - custom_base;
+          if (picked >= 0 && picked < static_cast<int>(attr_ids.size()))
+            node.id = static_cast<int32_t>(attr_ids[static_cast<size_t>(picked)]);
+          app.gam().gam_nodes_dirty = true;
         }
       }
       if (ImGui::TableSetColumnIndex(2)) {
-        int cc = 0;
-        for (int x = 0; x < 5; ++x)
-          if (color_letters[x] == r.color) {
-            cc = x;
-            break;
-          }
+        int current = AffixColor::index_of(node.color, node.active);
         ImGui::SetNextItemWidth(-FLT_MIN);
-        if (ImGui::Combo("##col", &cc, color_items, 5)) r.color = color_letters[cc];
+        if (ImGui::Combo("##col", &current, AffixColor::labels(), AffixColor::label_count())) {
+          AffixColor::value_of(current, &node.color, &node.active);
+          app.gam().gam_nodes_dirty = true;
+        }
       }
       if (ImGui::TableSetColumnIndex(3)) {
-        int pc = r.is_percent ? 1 : 0;
+        // "类型"= 节点系数 a(0 数值 / 1 百分比), 语义与内存道具页一致。
+        int current = node.a != 0.0f ? 1 : 0;
         ImGui::SetNextItemWidth(-FLT_MIN);
-        if (ImGui::Combo("##pct", &pc, pct_c.data(), static_cast<int>(pct_c.size())))
-          r.is_percent = (pc == 1);
+        if (ImGui::Combo("##pct", &current, pct_c.data(), static_cast<int>(pct_c.size()))) {
+          node.a = (current == 1) ? 1.0f : 0.0f;
+          app.gam().gam_nodes_dirty = true;
+        }
       }
       if (ImGui::TableSetColumnIndex(4)) {
         ImGui::SetNextItemWidth(-FLT_MIN);
-        int v = static_cast<int>(r.vmin);
-        if (ImGui::InputInt("##v", &v)) r.vmin = v;
+        if (ImGui::InputFloat("##v", &node.value, 1.0f, 100.0f, "%.6g")) {
+          app.gam().gam_nodes_dirty = true;
+        }
       }
       ImGui::PopID();
     }
     ImGui::EndTable();
   }
+  // 添加: 在节点链尾部追加一条(默认取第一个属性、白色、数值 0)。
   if (ImGui::Button("添加属性")) {
-    poq::GamItem::GInfoRow r{};
-    r.color = 0;
-    const auto& lst = ItemData::attr_display_list_ref();  // 默认取第一个属性名
-    r.name = lst.empty() ? std::string()
-                         : poq::utf8_to_gbk(attr_g_info_alias_u8(attr_bare_name_u8(lst[0])));
-    r.vmin = 0;
-    r.has_max = false;
-    r.is_percent = false;
-    app.gam().gam_grows.push_back(r);
+    poq::GamItem::AffixNode node;
+    node.id = attr_ids.empty() ? 0 : static_cast<int32_t>(attr_ids[0]);
+    node.active = 1;
+    node.color = 0;
+    node.a = 0.0f;
+    node.value = 0.0f;
+    node.c = 0.0f;
+    app.gam().gam_nodes.push_back(node);
     app.gam().gam_grow_sel.push_back(0);
+    app.gam().gam_nodes_dirty = true;
   }
   ImGui::SameLine();
-  if (ImGui::Button("删除选中")) {  // 删除勾选的行
-    for (int i = static_cast<int>(app.gam().gam_grows.size()) - 1; i >= 0; --i) {
+  if (ImGui::Button("删除选中")) {
+    for (int i = static_cast<int>(app.gam().gam_nodes.size()) - 1; i >= 0; --i) {
       if (i >= static_cast<int>(app.gam().gam_grow_sel.size()) ||
           !app.gam().gam_grow_sel[static_cast<size_t>(i)])
         continue;
-      app.gam().gam_grows.erase(app.gam().gam_grows.begin() + i);
+      app.gam().gam_nodes.erase(app.gam().gam_nodes.begin() + i);
       app.gam().gam_grow_sel.erase(app.gam().gam_grow_sel.begin() + i);
+      app.gam().gam_nodes_dirty = true;
     }
+  }
+  ImGui::SameLine();
+  if (ImGui::Button("清空")) {
+    app.gam().gam_nodes.clear();
+    app.gam().gam_grow_sel.clear();
+    app.gam().gam_nodes_dirty = true;
   }
   ImGui::NewLine();  // 提示另起一行
   ImGui::TextDisabled(
-      "改完后点\"保存文件\"即装配写回；模板头已隐藏、保存时自动补回。数值/"
-      "上限可任意改（变长会自动重排）。");
+      "改完后点\"保存文件\"写回。只改数值/颜色/系数时直接在原节点上改写，"
+      "物品的 G_Info 文本与记录长度不变；增删节点才会重排记录长度。");
 }
 
 }  // namespace poq

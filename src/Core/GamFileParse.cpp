@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+
 #include "Core/GamFile.h"
 #include "Core/GamFileInternal.h"
 #include "Core/ItemData.h"
@@ -116,17 +117,40 @@ static bool make_item(size_t pos, const std::vector<uint8_t>& buf, GamItem& it) 
 }
 
 namespace {
-struct WalkCtx {
-  GamFile& f;
-  GamContainer* cur = nullptr;
-  WalkCtx(GamFile& f_) : f(f_) {}
+struct SubtreeWalk {
+  size_t bytes = 1;
+  size_t possible_trailers = 0;
 };
 
-size_t walkSubtree(const std::vector<uint8_t>& buf, GamFile& f, GamContainer& cur, size_t p,
-                   int depth, int depth_limit, size_t active_cnt_off) {
-  if (p + 12 > buf.size()) return 1;
+bool starts_known_frame(const std::vector<uint8_t>& bytes, size_t start, uint32_t payload_length) {
+  if (payload_length < 0x100 || payload_length > 0x6000 ||
+      start + payload_length + 12 > bytes.size()) {
+    return false;
+  }
+  const size_t count_offset = start + 4 + payload_length;
+  const uint32_t count = GamFile::x59_dw(bytes, count_offset);
+  if (count == 0) {
+    return GamFile::x59_dw(bytes, count_offset + 4) == payload_length + 12;
+  }
+  if (count > gamfile_detail::kMaxGroupChildren) {
+    return false;
+  }
+  std::vector<uint8_t> content;
+  x59_range(bytes, start + 4, payload_length, 0x59, content);
+  std::string alias;
+  size_t alias_end = 0;
+  return find_alias(content, alias, alias_end);
+}
+
+SubtreeWalk walkSubtree(const std::vector<uint8_t>& buf, GamFile& f, GamContainer& cur, size_t p,
+                        int depth, int depth_limit, size_t active_cnt_off) {
+  if (p + 12 > buf.size()) {
+    return {};
+  }
   uint32_t L = GamFile::x59_dw(buf, p);
-  if (L < 0x100 || L > 0x6000 || p + 4 + L + 8 > buf.size()) return 1;
+  if (L < 0x100 || L > 0x6000 || p + 4 + L + 8 > buf.size()) {
+    return {};
+  }
   uint32_t cnt = GamFile::x59_dw(buf, p + 4 + L);
   uint32_t total = GamFile::x59_dw(buf, p + 4 + L + 4);
   std::vector<uint8_t> cc;
@@ -135,7 +159,9 @@ size_t walkSubtree(const std::vector<uint8_t>& buf, GamFile& f, GamContainer& cu
   size_t aend = 0;
   if (cnt == 0 && total == L + 12) {
     GamItem it;
-    if (!make_item(p, buf, it)) return 4 + L + 8;
+    if (!make_item(p, buf, it)) {
+      return {4 + L + 8};
+    }
     it.cnt_off = active_cnt_off;  // 所属组的 count 偏移(删除时递减)
     int idx = static_cast<int>(f.items.size());
     f.items.push_back(std::move(it));
@@ -146,19 +172,23 @@ size_t walkSubtree(const std::vector<uint8_t>& buf, GamFile& f, GamContainer& cu
     auto& gs = cur.gstat[active_cnt_off];
     gs.first += 1;
     gs.second = p + 4 + L + 8;
-    return 4 + L + 8;
+    return {4 + L + 8};
   }
-  if (find_alias(cc, a, aend) && cnt >= 1 && cnt <= 600 && depth < depth_limit) {
+  if (find_alias(cc, a, aend) && cnt >= 1 && cnt <= gamfile_detail::kMaxGroupChildren &&
+      depth < depth_limit) {
     size_t end = p + 4 + L + 4;
     unsigned guard = 0;
     uint32_t consumed = 0;
+    bool all_children_found = true;
+    size_t possible_child_trailers = 0;
     // 递归子节点: 直接步进, 失配则向前容差扫描(紧凑记录有尾部差异)
     while (consumed < cnt && guard < 800000u) {
       ++guard;
       size_t base = end;
-      size_t step = walkSubtree(buf, f, cur, end, depth + 1, depth_limit, p + 4 + L);
-      if (step > 1) {
-        end += step;
+      const auto child = walkSubtree(buf, f, cur, end, depth + 1, depth_limit, p + 4 + L);
+      if (child.bytes > 1) {
+        end += child.bytes;
+        possible_child_trailers = child.possible_trailers;
         ++consumed;
         continue;
       }
@@ -170,22 +200,47 @@ size_t walkSubtree(const std::vector<uint8_t>& buf, GamFile& f, GamContainer& cu
         ++steps;
         ++q;
         if (q + 16 > buf.size()) break;
-        size_t s2 = walkSubtree(buf, f, cur, q, depth + 1, depth_limit, p + 4 + L);
-        if (s2 > 1) {
-          end = q + s2;
+        const auto candidate = walkSubtree(buf, f, cur, q, depth + 1, depth_limit, p + 4 + L);
+        if (candidate.bytes > 1) {
+          end = q + candidate.bytes;
+          possible_child_trailers = candidate.possible_trailers;
           found = true;
           break;
         }
       }
       ++consumed;
       if (!found) {
+        all_children_found = false;
         end = base + 1;
       }
     }
-    return end - p;
+    if (!all_children_found || consumed != cnt) {
+      return {end - p};
+    }
+    // A last child group may have an opaque trailer. Check its possible word
+    // positions for the parent's exact length, stopping at any known next frame.
+    for (size_t trailer_index = 0; trailer_index <= possible_child_trailers; ++trailer_index) {
+      const size_t trailer_offset = end + 4 * trailer_index;
+      if (trailer_offset > buf.size() - 4) {
+        break;
+      }
+      const uint32_t word = GamFile::x59_dw(buf, trailer_offset);
+      const bool matches_length = word == trailer_offset + 4 - p;
+      if ((matches_length || trailer_index < possible_child_trailers) &&
+          starts_known_frame(buf, trailer_offset, word)) {
+        break;
+      }
+      if (matches_length) {
+        f.length_echo_starts.emplace(trailer_offset, p);
+        return {trailer_offset + 4 - p};
+      }
+    }
+    return {end - p, possible_child_trailers + 1};
   }
-  if (!a.empty()) return 4 + L + 8;  // obj 紧凑对象
-  return 1;                          // 未知数据, 逐字节前移(对齐 python)
+  if (!a.empty()) {
+    return {4 + L + 8};  // obj 紧凑对象
+  }
+  return {};  // 未知数据, 逐字节前移(对齐 python)
 }
 }  // namespace
 
@@ -222,12 +277,11 @@ bool gamfile_detail::parse_loaded(GamFile& f, const std::string& path_, std::str
     uint32_t L = GamFile::x59_dw(f.buf, pos);
     if (L >= 0x100 && L <= 0x6000 && pos + 4 + L + 8 <= f.buf.size()) {
       uint32_t cnt = GamFile::x59_dw(f.buf, pos + 4 + L);
-      uint32_t total = GamFile::x59_dw(f.buf, pos + 4 + L + 4);
       std::vector<uint8_t> cc;
       x59_range(f.buf, pos + 4, L, 0x59, cc);
       std::string a;
       size_t aend = 0;
-      if (find_alias(cc, a, aend) && cnt >= 1 && cnt <= 600 && !(cnt == 0 && total == L + 12)) {
+      if (find_alias(cc, a, aend) && cnt >= 1 && cnt <= kMaxGroupChildren) {
         // 顶层容器根: 走进整棵树, 物品归到本容器
         f.containers.back().end = pos;
         GamContainer nc;
@@ -236,12 +290,12 @@ bool gamfile_detail::parse_loaded(GamFile& f, const std::string& path_, std::str
         nc.insert_cnt_off = pos + 4 + L;
         f.containers.push_back(nc);
         cur = &f.containers.back();
-        pos += walkSubtree(f.buf, f, *cur, pos, 0, 8, cur->insert_cnt_off);
+        pos += walkSubtree(f.buf, f, *cur, pos, 0, 8, cur->insert_cnt_off).bytes;
         continue;
       }
     }
     // 平铺节点 -> 当前容器
-    pos += walkSubtree(f.buf, f, *cur, pos, 0, 8, cur->insert_cnt_off);
+    pos += walkSubtree(f.buf, f, *cur, pos, 0, 8, cur->insert_cnt_off).bytes;
   }
   f.containers.back().end = f.buf.size();
   size_t n = f.buf.size();
@@ -261,6 +315,13 @@ bool gamfile_detail::parse_loaded(GamFile& f, const std::string& path_, std::str
         c.insert_cnt_off = bo;
         c.insert_pos = be;
       }
+    }
+    // Keep recognizing the exact container-boundary echo on legacy layouts
+    // that needed a tolerant scan. A leaf record's own trailer is already handled there.
+    if (!c.item_idx.empty() && c.end - c.start >= 12 &&
+        f.items[static_cast<size_t>(c.item_idx.back())].rec_end <= c.end - 4 &&
+        GamFile::x59_dw(f.buf, c.end - 4) == c.end - c.start) {
+      f.length_echo_starts.emplace(c.end - 4, c.start);
     }
     if (c.end == n) c.last = true;
     if (c.start == f.dataoff) c.first = true;

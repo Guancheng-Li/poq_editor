@@ -2,10 +2,12 @@
 // (#18 自 src/main.cpp 机械拆分, 代码逐字节搬移, 逻辑未改动。)。
 
 #include <windows.h>
+
 #include <commdlg.h>
 #include <shellapi.h>
 #include <shlobj.h>  // SHBrowseForFolderW(目录选择)
 #include <shobjidl.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -19,7 +21,10 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
 #include "imgui.h"
+
+#include "UI/ApiMain.h"
 #include "UI/App.h"
 #include "Version.h"  // 生成的版本号头(POQ_VER_BUILD)
 
@@ -59,7 +64,7 @@ void render_welcome_dialog(App& app) {
       ImGui::TextUnformatted(line);
       y += line_h;
     }
-    // 版本行:与上方内容空一行区分,同样居中(日期由编译期 __DATE__ 自动取当天)
+    // 版本行与上方内容空一行，同样居中。
     y += line_h;  // 空一行
     const char* ver = kVersionText();
     float tw = ImGui::CalcTextSize(ver).x;
@@ -153,29 +158,47 @@ struct HelpTabContent {
   int step_count;
 };
 
+constexpr const char* kHelpCharacterCombatWarning =
+    "普通攻击、防御，五行攻击、防御，视野、攻击速度、移动速度不是普通加点，"
+    "生效方式涉及场景切换和道具属性覆盖、加成计算等，不建议直接修改，"
+    "建议作为道具属性修改，否则容易影响游戏平衡";
+
+constexpr const char* kHelpReadSnapshotPolicy =
+    "当前属性值统一显示最近一次读取的快照，目标属性值是本次编辑目标。"
+    "保存、导入模板不覆盖读取快照；切换人物或物品时显示各自缓存的读取值。"
+    "保存提示表示已写入内存或文件，游戏效果仍需按对应步骤刷新。"
+    "需要查看写入后的值时，再点击读取属性；重新读取会以读取值重置未保存的目标值。"
+    "新增或模板替换的词条没有原始对应行，当前列显示“新增词条”。";
+
 const char* const kHelpCharSteps[] = {
-    "1. 初始化:启动游戏并进入存档后,点顶部\"初始化\"打开游戏进程。",
-    "2. 读取属性:在\"角色\"下拉框选择要修改的人物,点\"读取属性\",网格中显示该人物的属性。",
+    "1. 初始化:启动游戏并进入存档后,点顶部\"初始化\"连接游戏进程并自动加载人物属性,无需拿起道具。",
+    "2. "
+    "读取属性:点\"读取属性\"刷新当前进程的人物数据,不会重新初始化进程;在\"角色\"下拉框选择人物。",
     "3. "
-    "修改:直接编辑网格中的各属性值;\"全局属性\"区为全队共享——金钱填好后点\"修改金钱\"写入,无敌模式/"
+    "修改:在属性表的\"目标属性值\"列编辑;金钱属于全队共享,填好后点\"修改金钱\"写入,无敌模式/"
     "一击必杀勾选即生效。",
     "4. 保存属性:点\"保存属性\"把人物属性写回游戏内存。",
     "5. 存档:在游戏里存档,读档后可查看修改后的属性。",
+    kHelpReadSnapshotPolicy,
+    kHelpCharacterCombatWarning,
 };
 
 const char* const kHelpItemSteps[] = {
-    "1. 初始化:点\"初始化\"打开游戏进程(自动完成物品捕获,无需额外操作)。",
+    "1. 初始化:点顶部\"初始化\"连接目标游戏进程并准备道具事件捕获,此时无需拿起物品。",
     "2. "
-    "钩住物品:在游戏里把要改的物品从物品栏中捡起来(注意必须从物品栏捡起,地上捡起无效),"
-    "钩子会锁定它。",
+    "选择物品:在游戏里把要改的物品从物品栏中拿起并保持在光标上。",
     "3. "
-    "读取属性:点\"读取属性\",表格显示当前所有词条(同时自动缓存一份,供\"复制上一件物品\"使用);"
-    "读不到或读到旧物品时,重复第 2 步再点读取。",
+    "读取属性:保持物品在光标上并切出游戏,点\"读取属性\"读取已捕获的物品。"
+    "读取不会清空事件记录,没有倒计时;普通悬停读取不会替换已记录的物品。"
+    "读取成功后显示词条并缓存一份。未捕获到物品会提示,不影响人物修改。",
     "4. "
-    "编辑词条:直接修改数值、颜色、类型,或用\"添加/删除/"
+    "编辑:固定属性表的\"当前属性值\"只读,在\"目标属性值\"列填写修改目标。"
+    "词条表的\"当前属性值\"显示最近读取的值,在\"目标属性值\"列填写要写入的数值;"
+    "输入或导入模板不会改变当前值。也可修改颜色、类型,或用\"添加/删除/"
     "清空\"调整数量;也可\"从模板读取\"、\"另存为\"批量处理。",
     "5. "
-    "保存属性:点\"保存属性\"写回内存。现有词条写回原链表节点;新增的词条由编辑器自动从节点池("
+    "保存属性:保持同一件物品在光标上,点\"保存属性\"写回读取时的目标;物品变化后须重新读取。"
+    "现有词条写回原链表节点;新增的词条由编辑器自动从节点池("
     "编辑器管理的一块固定内存)分配并接到链尾,无需手工干预。",
     "6. 游戏内生效:保存后在游戏里把该物品扔到地上再捡起来,修改才会真正生效。",
     "7. "
@@ -188,12 +211,14 @@ const char* const kHelpItemSteps[] = {
     "重置节点池(日常不用点):每次读档后点一次最保险,回收全部槽位、零风险;"
     "看到\"节点池无空闲槽\"提示时,先确认改过的物品都已扔下捡回,再点重置,然后重新保存。注意:"
     "背包里还有带新增词条的物品时不要点,会废掉那些词条。",
+    kHelpReadSnapshotPolicy,
 };
 
 const char* const kHelpSummonSteps[] = {
     "1. 版本差异:两版界面均可选野兽(含朱厌/善翼)、刺客、指定秦兵子类; Steam 召唤物"
     "攻击力普遍更强(刺客除外)。v1.30 受引擎限制,召唤物常无法造成伤害、只能拉仇恨,"
-    "但秦兵死亡可能有物品掉落; 刺客/部分组合在 1.30 上未充分验证,召唤失败时可点「取消」恢复默认后再试。",
+    "但秦兵死亡可能有物品掉落; 刺客/部分组合在 1.30 "
+    "上未充分验证,召唤失败时可点「取消」恢复默认后再试。",
     "2. 选择目标:选择要召唤的类别和具体类型(阵营可选队友/盟友),点\"激活\"。",
     "3. 召唤:激活后,在游戏里让力士使用\"烽火狼烟\",即可召唤出对应怪物。",
     "4. 取消:激活状态下点\"取消\",恢复烽火狼烟默认值(召唤狼)。",
@@ -211,7 +236,8 @@ const char* const kHelpGmSteps[] = {
     "player,文件或目录不存在可自行创建),重启游戏,在游戏中按回车依次输入\"{$objectpoq$}\"和\"r "
     "9\",屏幕出现激活提示。",
     "3. 执行命令:激活后在输入框输入 GM 命令,按回车或点\"执行\"按钮执行(工具内可以无视 GM "
-    "命令长度限制,但过长是否会崩溃没试过);可勾选\"执行次数\"批量执行。",
+    "命令长度限制,但过长是否会崩溃没试过);可勾选\"执行次数\"批量执行。"
+    "执行状态只表示命令已分发；look/dir/objlist 的游戏输出不再由工具捕捉。",
     "4. 历史命令:输入框内按上箭头向前翻最近执行过的命令(最多缓存 30 "
     "条,执行成功才入历史),下箭头往回翻;"
     "下翻翻过最新一条会还原浏览前正在输入的内容。焦点在常用命令列表时,上下箭头留给列表不切历史。",
@@ -227,7 +253,7 @@ const char* const kHelpH2Steps[] = {
     "用途:游戏参数(如物品爆率)以加密形式存放在\"游戏目录\\Data\\\"下,本工具对这些文件原地解密/"
     "加密。",
     "2. 解密:选择 Data 目录下的加密文件点\"解密\";转换前自动备份原文件为 "
-    "<名>.<yyyymmddhhMMss>.bak.<扩展名>。",
+    "<原文件名含扩展名>.<YYYYMMDDHHMMSS>.bak。",
     "3. 编辑:解密后的文件是 GBK 编码的表格,请用 Excel "
     "打开、编辑、保存;修改方法可参考论坛或其他教程。",
     "4. "
@@ -240,7 +266,7 @@ const char* const kHelpGamSteps[] = {
     "1. 用途:直接编辑 .gam 存档文件里的物品(文件级,不依赖游戏内存/注入)。",
     "2. 打开:点\"打开 gam\"选择存档(游戏运行时默认进 System\\game "
     "目录)。左侧树按\"地图→物品\"两级展开。打开时会自动备份原文件为 "
-    "<名>.<yyyymmddhhMMss>.bak.gam。",
+    "<原文件名含扩展名>.<YYYYMMDDHHMMSS>.bak。",
     "3. 选中:点物品名字选中它(右侧进入编辑);点地图/房间名选中该容器。上方\"记录长度 N "
     "字节\"是该条记录的净内容大小。",
     "4. "
@@ -271,11 +297,47 @@ const char* const kHelpGamSteps[] = {
     "gam\"才能看到最新数据;在工具里改完存档文件后,进游戏读档生效。",
 };
 
+const char* const kHelpSaveSteps[] = {
+    "打开存档:在游戏目录 System\\user 下选择 player_XX.use。每次成功打开都会在原文件旁"
+    "生成一个 <原文件名含扩展名>.<YYYYMMDDHHMMSS>.bak 备份。"
+    "选择人物/队友后,再选人物修改或道具修改子页。"
+    "不需要初始化游戏进程。",
+    "读取属性:从磁盘重新读取当前 .use，刷新人物和道具的快照及目标值，放弃未保存编辑。"
+    "本次打开期间，同一个人物的选择框文字保持不变。",
+    kHelpReadSnapshotPolicy,
+    "【人物修改】",
+    "选中人物后可编辑姓名、别名、职业、性别、团队金钱和人物字段。身份字段标记为谨慎修改,"
+    "人物选择框保留本次打开时的显示文字。金钱属于整个团队;"
+    "生命/精气上限、六项基础属性及普通和五行攻防在存档里有两处,应用时会同步写入。"
+    "-1 表示原档未定义,不需要修改时保留原值。",
+    "点人物属性表上方的\"应用人物数值\"保存整份 .use,再进游戏读档核对结果。"
+    "游戏若在打开后重存了文件,应用会停止并提示点击\"读取属性\"，避免覆盖新存档。",
+    "人物字段包含保存快照和基础值,装备加成由游戏另行计算。建议卸下所有装备并存档后再改人物字段,"
+    "否则游戏显示值可能与实际存档值不同。",
+    kHelpCharacterCombatWarning,
+    "【道具修改】",
+    "选择人物后,在道具修改子页选背包、快捷栏或装备物品。同一格叠放的物品需再选具体实例;"
+    "词条表按本体、镶嵌宝石分别列出。",
+    "固定属性表按\"属性/当前属性值/目标属性值\"显示名字、别名及固定字段;"
+    "词条表的\"当前属性值\"只读,在\"目标属性值\"列编辑。当前值来自读取的存档,"
+    "编辑缓冲、切换物品和保存都不会刷新当前属性值。添加和清空只作用于物品本体,"
+    "删除勾选行可分别处理本体和宝石。\"从模板读取\"导入,\"另存为\"导出模板。",
+    "点\"应用到use存档\"写盘,再在游戏里读档。修改存档中的道具后,最好在游戏里"
+    "将该物品丢弃再捡起,刷新属性显示;只读档时鼠标提示可能仍使用旧的 G_Info 文本,"
+    "例如改为未鉴定后仍看到旧属性。",
+    "药品的词条编号与装备不同:龙血树脂在存档中是 127:异常时间减少,"
+    "游戏提示的 00 是另一套显示编号,改药品时请认准存档词条编号和物品实例。",
+};
+
 void render_help_popup(App& app) {
   static const HelpTabContent kHelpTabs[] = {
-      {"人物修改", kHelpCharSteps, 5},   {"道具修改", kHelpItemSteps, 9},
-      {"召唤修改", kHelpSummonSteps, 6}, {"GM命令", kHelpGmSteps, 6},
-      {"H2解密", kHelpH2Steps, 5},       {"gam修改", kHelpGamSteps, 11},
+      {"use存档修改", kHelpSaveSteps, IM_ARRAYSIZE(kHelpSaveSteps)},
+      {"道具修改", kHelpItemSteps, IM_ARRAYSIZE(kHelpItemSteps)},
+      {"召唤修改", kHelpSummonSteps, 6},
+      {"GM命令", kHelpGmSteps, 6},
+      {"H2解密", kHelpH2Steps, 5},
+      {"gam存档修改", kHelpGamSteps, 11},
+      {"人物修改（淘汰）", kHelpCharSteps, IM_ARRAYSIZE(kHelpCharSteps)},
   };
   // 固定尺寸(不随 tab 内容变化), 超出屏幕时收窄; 仍然居中、不可拖动、不可缩放
   ImVec2 vp = ImGui::GetMainViewport()->Size;
@@ -295,9 +357,11 @@ void render_help_popup(App& app) {
   if (ImGui::BeginTabBar("helptabs")) {
     const int kHelpTabCount = static_cast<int>(sizeof(kHelpTabs) / sizeof(kHelpTabs[0]));
     for (int i = 0; i < kHelpTabCount; ++i) {
+      if (i == 6 && app.hidden) {
+        continue;
+      }
       // 打开后的第一帧把当前主 tab 对应的说明设为选中,之后可自由切换。
-      // help_tab 用主 tab 序号(0人物 1道具 2召唤 3GM 4H2 5gam); 调试 tab(6/7)没有说明页,
-      // 不跳。
+      // help_tab uses the matching main-tab ID; debug tabs (7/8) have no help page.
       int want = (app.help_tab >= 0 && app.help_tab < kHelpTabCount) ? app.help_tab : -1;
       ImGuiTabItemFlags flags = (app.help_jump && i == want) ? ImGuiTabItemFlags_SetSelected : 0;
       if (ImGui::BeginTabItem(kHelpTabs[i].name, nullptr, flags)) {
@@ -308,7 +372,15 @@ void render_help_popup(App& app) {
         ImGui::Spacing();
         ImGui::PushTextWrapPos(0.0f);  // 按正文区宽度换行
         for (int s = 0; s < kHelpTabs[i].step_count; ++s) {
-          ImGui::TextWrapped("%s", kHelpTabs[i].steps[s]);
+          const char* step = kHelpTabs[i].steps[s];
+          const bool save_section = i == 0 && (std::strcmp(step, "【人物修改】") == 0 ||
+                                               std::strcmp(step, "【道具修改】") == 0);
+          if (save_section) {
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.55f, 0.78f, 1.0f, 1.0f), "%s", step);
+          } else {
+            ImGui::TextWrapped("%s", step);
+          }
           ImGui::Spacing();
         }
         ImGui::PopTextWrapPos();

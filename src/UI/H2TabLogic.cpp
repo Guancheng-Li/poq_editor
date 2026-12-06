@@ -1,22 +1,19 @@
 // H2 Tab —— 加解密与批量转换逻辑。
 
 #include "UI/H2TabLogic.h"
+
 #include <windows.h>
-#include <shlobj.h>
+
 #include <cstdio>
 #include <filesystem>
 #include <string>
 #include <vector>
-#include "Core/GameModder.h"
-#include "Native/ProcessMemory.h"
+
+#include "Core/FileBackup.h"
 #include "UI/App.h"
+#include "UI/UiBackupClose.h"
 
 namespace poq {
-
-std::wstring h2_backup_path(const std::wstring& path, bool /*decrypt*/) {
-  // 命名与 gam 一致: <base>.<yyyymmddhhMMss>.bak.<ext>(加密/解密都备份)
-  return timestamped_bak_path(path);
-}
 
 // 解密:首字节 0x80 则去掉后其余 ^0x78;否则视为已明文原样返回(python decrypt_bytes 同语义)。
 std::vector<unsigned char> h2_decrypt_bytes(const std::vector<unsigned char>& d) {
@@ -92,30 +89,15 @@ void h2_do_convert(App& app, const std::wstring& path, bool decrypt, bool make_b
   app.set_status(decrypt ? "H2 解密成功" : "H2 加密成功");
 }
 
-// 文件选择框初始目录:已连接/枚举到 poq.exe 时用其所在目录,否则工具所在目录。
-std::wstring h2_initial_dir(App& app) {
-  std::optional<unsigned int> pid;
-  if (app.modder().mem().is_open())
-    pid = app.modder().pid();
-  else if (auto s = try_get_selected_pid(app))
-    pid = s;
-  if (!pid) pid = find_poq_pid(app);
-  if (pid) {
-    auto path = poq::ProcessMemory::find_module_path(*pid, "POQ.exe");
-    if (path) {
-      std::string p = *path;
-      size_t pos = p.find_last_of("/\\");
-      if (pos != std::string::npos) {
-        std::wstring dir = utf8_to_wide(p.substr(0, pos));
-        if (!dir.empty() && ::GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES)
-          return dir;
-      }
-    }
-  }
-  return app_dir_w();
+std::wstring h2_backup_path(const std::wstring& path, bool /*decrypt*/) {
+  // 统一命名: 原文件名(含扩展名) + ".YYYYMMDDHHMMSS.bak"(与 use/gam 一致)。
+  return poq::FileBackup::make_backup_path(path);
 }
 
-// 选择文件后的统一入口:有备份 -> 弹三选一;否则直接转换。
+// 选择文件后的统一入口。
+// 备份名含秒级时间戳, 正常情况每次都是新名字, 直接备份并转换。
+// 只有"同一秒内对同一文件再次转换"才会撞上同名备份, 那时才弹窗让用户决定
+// 覆盖/跳过/取消(避免把刚生成的那份好备份覆盖掉)。
 void h2_begin_convert(App& app, const std::wstring& path, bool decrypt) {
   std::wstring bak = h2_backup_path(path, decrypt);
   if (::GetFileAttributesW(bak.c_str()) != INVALID_FILE_ATTRIBUTES) {
@@ -129,39 +111,9 @@ void h2_begin_convert(App& app, const std::wstring& path, bool decrypt) {
 
 // 点击解密/加密按钮:弹文件选择框,选好即转换。
 void h2_on_convert(App& app, bool decrypt) {
-  std::string sel = open_file_dialog(h2_initial_dir(app), L"所有文件 (*)\0*.*\0\0");
+  std::string sel = open_game_file_dialog(app, GameDirectory::H2, L"所有文件 (*)\0*.*\0\0");
   if (sel.empty()) return;  // 用户取消
   h2_begin_convert(app, utf8_to_wide(sel), decrypt);
-}
-
-// 目录选择回调:设置初始选中目录。
-static int CALLBACK h2_browse_callback(HWND hwnd, UINT uMsg, LPARAM lParam, LPARAM lpData) {
-  (void)lParam;  // 回调签名固定参数, 初始目录走 lpData
-  if (uMsg == BFFM_INITIALIZED && lpData)
-    ::SendMessageW(hwnd, BFFM_SETSELECTIONW, TRUE, lpData);  // lpData = 初始目录宽串
-  return 0;
-}
-
-// 目录选择框(SHBrowseForFolderW,自带 COM 处理,无需预初始化)。
-std::wstring h2_pick_folder_dialog(const std::wstring& dir) {
-  wchar_t disp[MAX_PATH]{};
-  BROWSEINFOW bi{};
-  bi.hwndOwner = nullptr;
-  bi.pidlRoot = nullptr;
-  bi.pszDisplayName = disp;
-  bi.lpszTitle = L"选择要批量加解密的目录";
-  bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-  bi.lpfn = h2_browse_callback;
-  bi.lParam = reinterpret_cast<LPARAM>(dir.c_str());
-  PIDLIST_ABSOLUTE pidl = ::SHBrowseForFolderW(&bi);
-  if (!pidl) return L"";  // 用户取消
-  wchar_t path[MAX_PATH]{};
-  bool ok = ::SHGetPathFromIDListW(pidl, path) != FALSE;
-  ::CoTaskMemFree(pidl);
-  if (!ok) return L"";
-  std::wstring s(path);
-  while (s.size() > 3 && s.back() == L'\\') s.pop_back();  // 去末尾反斜杠(根目录除外)
-  return s;
 }
 
 // 批量结果统计。
@@ -194,8 +146,9 @@ H2BatchResult h2_batch_convert(const std::wstring& dir, bool decrypt) {
       r.skipped++;
       continue;
     }  // 方向不符,跳过
+    // 每个文件独立生成时间戳备份; 同一秒重复转换同一文件时覆盖旧备份(批量模式不弹窗)。
     std::wstring bak = h2_backup_path(wp, decrypt);
-    if (!h2_copy_file(wp, bak)) {
+    if (!::CopyFileW(wp.c_str(), bak.c_str(), FALSE)) {
       r.failed++;
       continue;
     }
@@ -224,7 +177,7 @@ void h2_run_batch(App& app, const std::wstring& dir, bool decrypt) {
 
 // 目录按钮点击:弹目录选择框,选好进确认弹窗。
 void h2_on_batch(App& app, bool decrypt) {
-  std::wstring dir = h2_pick_folder_dialog(h2_initial_dir(app));
+  std::wstring dir = open_game_folder_dialog(app, GameDirectory::H2);
   if (dir.empty()) return;  // 用户取消
   app.h2_dir = dir;
   app.h2_dir_decrypt = decrypt;

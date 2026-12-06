@@ -1,5 +1,7 @@
 #include "Core/SummonSteamInternal.h"
+
 #include <windows.h>
+
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -9,14 +11,13 @@
 #include <stdexcept>
 #include <tuple>
 #include <vector>
-#include "Core/Json.h"
+
 #include "Core/SummonScratch.h"
 #include "Core/TextCodec.h"
 
 namespace poq {
 namespace summon_steam {
 namespace detail {
-
 
 // ---------------------------------------------------------------------------
 // 常量(对齐 summon_tool_steam.py)
@@ -30,10 +31,10 @@ constexpr uintptr_t kOffMatcherImm = 0x6FAC6;  // 名字匹配器 push 0/1
 constexpr uintptr_t kOffNamePaoXiao = 0x2371A4;  // 名字槽 slot8(狍鸮)   [旧 0x539771A4]
 constexpr uintptr_t kOffNameZhuYan = 0x2371B0;   // 名字槽 slot9(朱厌源) [旧 0x539771B0]
 // kOffNameShanYi 见 SummonSteamInternal.h
-constexpr uintptr_t kOffRecBow = 0x4DF5C0;       // 刺客弓记录  [旧 0x53C1F5C0]
-constexpr uintptr_t kOffRecKnife = 0x4DF700;     // 刺客刀记录  [旧 0x53C1F700]
-constexpr uintptr_t kOffQinTable = 0x4BAB78;     // 秦兵类型表  [旧 0x53bfab78]
-constexpr uintptr_t kOffQinNullPtr = 0x4BA410;   // 空指针哨兵  [旧 0x53bfa410]
+constexpr uintptr_t kOffRecBow = 0x4DF5C0;      // 刺客弓记录  [旧 0x53C1F5C0]
+constexpr uintptr_t kOffRecKnife = 0x4DF700;    // 刺客刀记录  [旧 0x53C1F700]
+constexpr uintptr_t kOffQinTable = 0x4BAB78;    // 秦兵类型表  [旧 0x53bfab78]
+constexpr uintptr_t kOffQinNullPtr = 0x4BA410;  // 空指针哨兵  [旧 0x53bfa410]
 // kOffFlag 见 SummonSteamInternal.h
 constexpr uint32_t kQinStride = 0x140;
 constexpr uint32_t kRecBowIdx = 469;  // (kOffRecBow-8-kOffQinTable)/kQinStride, 刀=+1
@@ -130,32 +131,6 @@ std::vector<unsigned char> gbk_bytes(const std::string& s) {
   return std::vector<unsigned char>(g.begin(), g.end());
 }
 
-// %TEMP% 下的备份文件路径(发布目录不写文件)。
-std::wstring backup_path() {
-  wchar_t tmp[MAX_PATH];
-  ::GetTempPathW(MAX_PATH, tmp);
-  return std::wstring(tmp) + L"poq_summon_qin_backup.json";
-}
-
-bool write_text_file_utf8(const std::wstring& path, const std::string& text) {
-  FILE* f = _wfopen(path.c_str(), L"wb");
-  if (!f) return false;
-  bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
-  fclose(f);
-  return ok;
-}
-
-std::string read_text_file_utf8(const std::wstring& path) {
-  FILE* f = _wfopen(path.c_str(), L"rb");
-  if (!f) return "";
-  std::string out;
-  char buf[4096];
-  size_t n;
-  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
-  fclose(f);
-  return out;
-}
-
 std::string hex8_bytes(const std::vector<unsigned char>& b) {
   std::string out;
   for (unsigned char c : b) {
@@ -201,101 +176,28 @@ void cmd_cike(ProcessMemory& mem, bool on, std::string& log) {
 }
 
 // ---------------------------------------------------------------------------
-// 秦兵类型表备份(写 %TEMP%\poq_summon_qin_backup.json)
+// Legacy helper calls are covered by the process-bound SummonSession snapshot.
 // ---------------------------------------------------------------------------
 void save_qin_backup(ProcessMemory& mem,
                      const std::vector<std::tuple<int, int, uintptr_t>>& mutated,
                      uintptr_t scratch) {
   (void)mem;
-  json::Value root = json::Value::make_object();
-  json::Value recs = json::Value::make_object();
-  for (const auto& m : mutated) {
-    int r, off;
-    uintptr_t v;
-    std::tie(r, off, v) = m;
-    json::Value item = json::Value::make_object();
-    item.set("off", json::Value::make_number(off));
-    item.set("v", json::Value::make_number(static_cast<double>(v)));
-    recs.set(std::to_string(r), std::move(item));  // 键 = rec(steam 版)
-  }
-  root.set("recs", std::move(recs));
-  root.set("scratch", scratch ? json::Value::make_number(static_cast<double>(scratch))
-                              : json::Value::make_null());
-  write_text_file_utf8(backup_path(), json::write(root, false));
+  (void)mutated;
+  (void)scratch;
+  // The process-bound SummonSession owns the original table pointer snapshot.
 }
 
 bool restore_qin_backup(ProcessMemory& mem) {
-  std::string text = read_text_file_utf8(backup_path());
-  if (text.empty()) return false;
-  try {
-    json::Value root = json::parse(text);
-    const json::Value* recs = root.find("recs");
-    if (!recs || !recs->is_object()) return false;
-    uintptr_t scratch = 0;
-    if (const json::Value* s = root.find("scratch"))
-      if (s->is_number()) scratch = static_cast<uintptr_t>(s->number);
-    // 加固(2026-10-16 召唤卡死排查): 备份可能跨游戏会话残留 —— 新会话里类型表
-    // 是全新的(field[0] 本来就是原值), 此时还原无害, 但**释放旧 scratch 地址极
-    // 危险**: 那块内存可能已被别的东西占用, VirtualFreeEx 掉它 = 破坏游戏内存。
-    // 判据: 仅当 field 值仍指向旧 scratch 区间 [scratch, scratch+0x4000)(重定向
-    // 还在)才允许释放; 否则跳过释放(宁可泄漏 16KB 的死地址, 不冒释放别人的险)。
-    bool redirect_active = false;
-    if (scratch) {
-      for (const auto& kv : recs->object) {
-        double off = 4;
-        if (kv.second.is_object()) {
-          if (const json::Value* x = kv.second.find("off")) off = x->number;
-        }
-        int rec = std::atoi(kv.first.c_str());
-        try {
-          uint32_t cur =
-              mem.read_u_int32(rt(kOffQinTable) + 8 + static_cast<uintptr_t>(rec) * kQinStride +
-                               static_cast<uintptr_t>(off));
-          if (cur >= scratch && cur < scratch + 0x4000) {
-            redirect_active = true;
-            break;
-          }
-        } catch (...) {
-        }
-      }
-    }
-    int n = 0;
-    for (const auto& kv : recs->object) {
-      double off = 4, v = 0;
-      if (kv.second.is_object()) {
-        if (const json::Value* x = kv.second.find("off")) off = x->number;
-        if (const json::Value* x = kv.second.find("v")) v = x->number;
-      } else if (kv.second.is_number()) {
-        v = kv.second.number;  // 旧格式: 裸指针 = field[1]
-      }
-      int rec = std::atoi(kv.first.c_str());
-      try {
-        mem.write_u_int32(rt(kOffQinTable) + 8 + static_cast<uintptr_t>(rec) * kQinStride +
-                              static_cast<uintptr_t>(off),
-                          static_cast<uint32_t>(v));
-        ++n;
-      } catch (...) {
-      }
-    }
-    if (scratch && redirect_active) {
-      try {
-        mem.free(scratch);
-      } catch (...) {
-      }
-    }
-    ::DeleteFileW(backup_path().c_str());
-    return n > 0;
-  } catch (...) {
-    return false;
-  }
+  (void)mem;
+  // Restored once, atomically, before each command. Never consume stale temp files.
+  return false;
 }
 
 class QinScratch {
 public:
-  explicit QinScratch(ProcessMemory& mem) : mem_(mem), base_(alloc_summon_scratch(mem)) {}
-  // ★ 析构不释放 scratch:游戏召唤时才读 field[0] -> 标签,立即释放会导致游戏
-  // 访问已释放内存而卡死。scratch 驻留到下次召唤命令的 restore_qin_backup
-  // (读备份文件里的 scratch 地址统一释放,与 python 行为一致)。
+  explicit QinScratch(ProcessMemory& mem) : mem_(mem) {}
+  // Existing game objects may retain these strings even after restoring the table.
+  // Keep scratch resident until the target process exits.
   ~QinScratch() {}
   QinScratch(const QinScratch&) = delete;
   QinScratch& operator=(const QinScratch&) = delete;
@@ -303,17 +205,14 @@ public:
   uintptr_t put(const std::string& gbk_name) {
     std::vector<unsigned char> data = gbk_bytes(gbk_name);
     data.push_back(0);
-    mem_.write(base_ + off_, data);
-    uintptr_t p = base_ + off_;
-    off_ += data.size();
-    return p;
+    base_ = intern_summon_scratch(mem_, data);
+    return base_;
   }
   uintptr_t base() const { return base_; }
 
 private:
   ProcessMemory& mem_;
   uintptr_t base_ = 0;
-  size_t off_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -488,7 +387,10 @@ std::map<std::string, std::string> parse_args(const std::vector<std::string>& ar
 }
 
 int parse_int(const std::string& s) {
-  return static_cast<int>(std::strtol(s.c_str(), nullptr, 0));
+  size_t consumed = 0;
+  const int value = std::stoi(s, &consumed, 0);
+  if (consumed != s.size()) throw std::runtime_error("Invalid summon integer: " + s);
+  return value;
 }
 
 // 运行时定位自检:偏移过期(游戏更新)时立刻中止,而不是把补丁写进无关内存崩游戏

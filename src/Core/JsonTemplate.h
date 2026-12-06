@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+
 #include "Core/ItemProperty.h"
 #include "Core/Json.h"
 #include "Core/OffsetsConfig.h"
@@ -19,7 +20,7 @@ struct BasicState {
 
 /// JSON 物品属性模板的加载结果(对应 Python json_template.load 的返回值)。
 struct TemplateLoadResult {
-  /// 基础属性:{label: int}(已 clamp,不含只读字段)。
+  /// 基础属性:{label: int}(已 clamp; 只读字段只回填界面, 写内存时跳过)。
   std::map<std::string, int> basic_values;
   /// 字符串基础字段:{规范标签: 值}(如 道具名字/道具别名)。UTF-8,与导出同编码。
   std::map<std::string, std::string> basic_strings;
@@ -33,7 +34,7 @@ struct TemplateLoadResult {
 ///
 /// 模板格式:
 ///   {
-///     "武器等级": 5,                # 基础属性:按字段名,值见下
+///     "道具等级": 5,                # 基础属性:按字段名,值见下
 ///     "是否鉴定": "已鉴定",          # enum 存显示名
 ///     "五行": "金",                  # enum 存显示名
 ///     "耐久度": 100,
@@ -45,7 +46,7 @@ struct TemplateLoadResult {
 ///   }
 ///
 /// 基础属性:没有特殊说明的字段存原始内存值(int);是否鉴定/五行 存显示名;
-/// 武器名字/别名 存字符串(只读,加载时不写内存)。属性值(属性值)可选,缺省 0。
+/// 道具名字/别名 存字符串。属性值(属性值)可选,缺省 0。
 class JsonTemplate {
 public:
   /// 加载 JSON 模板。

@@ -1,4 +1,5 @@
 #include "Core/OffsetsConfig.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -155,11 +156,6 @@ ModeCfg OffsetsConfig::default_mode() {
     cap.type_max = 52;
     m.hook.capture = cap;
   }
-  // 背包拿起边缘门(1.30):[POQ.exe+0x26DABC]==1 表示正在从背包拿起物品(手持)。
-  m.hook.flag_module = "POQ.exe";
-  m.hook.flag_offset = 0x26DABC;
-  m.hook.flag_value = 1;
-
   auto F = [](const char* label, uint32_t offset, const char* type) {
     BasicFieldCfg f;
     f.label = label;
@@ -179,11 +175,11 @@ ModeCfg OffsetsConfig::default_mode() {
   bf.codepage = 0;
   m.basic_fields.push_back(bf);
 
-  bf = F("武器ID", 0x20, "word");
+  bf = F("道具ID", 0x20, "word");
   bf.readonly = true;
   m.basic_fields.push_back(bf);
 
-  bf = F("武器等级", 0x34, "dword");
+  bf = F("道具等级", 0x34, "dword");
   bf.min = 1;
   bf.max = 9;
   m.basic_fields.push_back(bf);
@@ -270,8 +266,10 @@ ModeCfg OffsetsConfig::steam_mode() {
   ModeCfg m;
   m.name = "Steam版";
   m.hook.module = "EasyRPG.dll";
-  m.hook.offset = 141054;  // 0x226FE
-  m.hook.aob = "8B 44 86 30 5E 5D C2 04 00 83 C8 FF 5E 5D C2 04 00 CC";
+  m.hook.offset = 0x4CB58;
+  m.hook.aob = "E8 33 71 FD FF";
+  m.hook.setter_offset = 0x23C90;
+  m.hook.position_name_offset = 0x235EB4;
   CaptureCfg cap;  // item_type:标记==101 且类型 ∈ [0,52] 才捕获
   cap.type = "item_type";
   cap.mark_offset = 0x1C;
@@ -281,11 +279,6 @@ ModeCfg OffsetsConfig::steam_mode() {
   cap.type_min = 0;
   cap.type_max = 52;
   m.hook.capture = cap;
-  // 背包拿起门(steam):[POQ.exe+0x261F84]==1 表示正在从背包拿起物品(手持),
-  // 悬停/场景/地上捡起时为 0。用它把"悬停读取"排除在捕获之外。
-  m.hook.flag_module = "POQ.exe";
-  m.hook.flag_offset = 0x261F84;
-  m.hook.flag_value = 1;
   // basic_fields 与 v1.30 相同(steam 偏移表同构)。
   m.basic_fields = default_mode().basic_fields;
   return m;

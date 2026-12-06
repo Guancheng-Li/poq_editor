@@ -8,6 +8,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+
 #include "Core/GamCatalog.h"
 #include "Core/GamFile.h"
 
@@ -25,7 +26,8 @@ struct AppGamState {
   std::vector<uint8_t> gam_clip_record;
   bool gam_has_record = false;
   std::map<std::string, int64_t> gam_clip_fields;
-  std::string gam_clip_ginfo;
+  // "复制属性/粘贴属性"的词条载荷: 按顺序复制原始节点(不再走 G_Info 文本)。
+  std::vector<poq::GamItem::AffixNode> gam_clip_nodes;
   std::string gam_clip_name, gam_clip_alias;
   bool gam_has_attrs = false;
   poq::GamCatalog gam_catalog;
@@ -33,7 +35,6 @@ struct AppGamState {
   int gam_sel_cat = 0;
   int gam_sel_cat_item = 0;
   std::vector<std::pair<int, std::vector<uint8_t>>> gam_added;
-  std::string gam_last_dir;
   poq::SceneCatalog gam_scene_cat;
   bool gam_scene_loaded = false;
 
@@ -60,12 +61,12 @@ struct AppGamState {
   bool gam_item_names_loaded = false;
   bool gam_data_load_tried = false;
 
-  char gam_ginfo_buf[32768] = {0};
-  bool gam_ginfo_pending = false;
-  std::vector<poq::GamItem::GInfoRow> gam_grows;
+  // 词条表的数据源是物品的数值节点(不是 G_Info 文本): 一行 = 一个 44 字节节点。
+  // 同 ID 的多个节点各占一行, 保持原顺序; 保存时只补丁式改写编辑过的字段。
+  std::vector<poq::GamItem::AffixNode> gam_nodes;
   std::vector<uint8_t> gam_grow_sel;
-  std::string gam_gheader;
-  std::string gam_gtext_loaded;
+  bool gam_nodes_dirty = false;  // 有未提交到 GamItem 的节点编辑
+  std::string gam_gtext_seen;    // 装载时的 G_Info 文本(只用于保存前核对内容未变)
   char gam_alias_buf[64] = {0};
   char gam_name_buf[128] = {0};
 };

@@ -4,78 +4,48 @@
 // (locate_members)与 CharCapture AOB hook--Python 的 main_window 也只用固定偏移定位。
 
 #include "Core/Characters.h"
+
 #include <windows.h>
+
 #include <algorithm>
 #include <cstring>
 #include <set>
+#include <stdexcept>
 #include <utility>
 
 namespace poq {
 
 // ---------------------------------------------------------------------------
-// GBK 编码辅助(与 GameModder.cpp 内同名函数等价,这里为保持 Characters 自包含)
+// Lossless conversion is required for editable game identity strings.
 // ---------------------------------------------------------------------------
 namespace {
 
-// 把一个 Unicode 码点编码为 GBK(CP936)字节。失败用 "?" 替代。
-std::string gbk_encode_one(uint32_t cp) {
-  wchar_t wbuf[2];
-  int n = 0;
-  if (cp > 0xFFFF) {
-    wbuf[0] = L'?';
-    n = 1;
-  } else {
-    wbuf[0] = static_cast<wchar_t>(cp);
-    n = 1;
+std::optional<std::string> encode_character_string(const std::string& text) {
+  if (text.find('\0') != std::string::npos || text.size() > 100) {
+    return std::nullopt;
   }
-  char buf[8];
-  int len = ::WideCharToMultiByte(936, 0, wbuf, n, buf, sizeof(buf), nullptr, nullptr);
-  if (len <= 0) return "?";
-  return std::string(buf, static_cast<size_t>(len));
-}
-
-// 把 UTF-8 字符串解码为 Unicode 码点序列(非法字节跳过)。
-std::vector<uint32_t> utf8_to_codepoints(const std::string& s) {
-  std::vector<uint32_t> out;
-  size_t i = 0;
-  while (i < s.size()) {
-    unsigned char c = static_cast<unsigned char>(s[i]);
-    uint32_t cp = 0;
-    size_t need = 0;
-    if (c < 0x80) {
-      cp = c;
-      need = 1;
-    } else if ((c & 0xE0) == 0xC0) {
-      cp = c & 0x1F;
-      need = 2;
-    } else if ((c & 0xF0) == 0xE0) {
-      cp = c & 0x0F;
-      need = 3;
-    } else if ((c & 0xF8) == 0xF0) {
-      cp = c & 0x07;
-      need = 4;
-    } else {
-      ++i;
-      continue;
-    }
-    if (i + need > s.size()) break;
-    bool ok = true;
-    for (size_t k = 1; k < need; ++k) {
-      unsigned char cc = static_cast<unsigned char>(s[i + k]);
-      if ((cc & 0xC0) != 0x80) {
-        ok = false;
-        break;
-      }
-      cp = (cp << 6) | (cc & 0x3F);
-    }
-    if (!ok) {
-      ++i;
-      continue;
-    }
-    out.push_back(cp);
-    i += need;
+  if (text.empty()) {
+    return std::string();
   }
-  return out;
+  const int wide_length = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                                                static_cast<int>(text.size()), nullptr, 0);
+  if (wide_length == 0) {
+    return std::nullopt;
+  }
+  std::wstring wide_text(static_cast<size_t>(wide_length), L'\0');
+  if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                            static_cast<int>(text.size()), wide_text.data(), wide_length) == 0) {
+    return std::nullopt;
+  }
+  BOOL substituted = FALSE;
+  char bytes[100]{};
+  const int byte_length =
+      ::WideCharToMultiByte(936, WC_NO_BEST_FIT_CHARS, wide_text.data(), wide_length, bytes,
+                            sizeof(bytes), nullptr, &substituted);
+  if (byte_length == 0 || substituted != FALSE) {
+    return std::nullopt;
+  }
+  return std::string(bytes, static_cast<size_t>(byte_length));
 }
 
 }  // namespace
@@ -85,7 +55,7 @@ std::vector<uint32_t> utf8_to_codepoints(const std::string& s) {
 // ---------------------------------------------------------------------------
 // 全部可选队友白名单(名字 -> 职业显示名,共 16 人)。
 // 定位时槽内实际名字必须命中白名单才认(排除 NPC/杂物/脏数据);
-// 下拉显示格式 = "职业-名字"(如 刺客-荆无忌)。
+// 下拉显示格式 = "职业-名字-别名"(如 刺客-荆无忌-jingwuji)。
 const std::map<std::string, std::string>& known_members() {
   static const std::map<std::string, std::string> kMembers = {
       {"荆无忌", "刺客"}, {"田玥琳", "刺客"}, {"赵茜", "刺客"},   {"孔刚", "力士"},
@@ -162,6 +132,7 @@ const std::vector<CharFieldCfg>& char_fields() {
       // 直接写安全, 换图/切场景时读取生效。**有效范围有限**: 100/300/500 实测变快,
       // 3000 实测反而变慢(移动计算对超大值溢出/饱和), 上限设 999。
       CharFieldCfg{"移动速度", 0x190, 0, CharKind::Dword, {}, 0, 999, std::nullopt},
+      CharFieldCfg{"攻击速度", 0x194, 0, CharKind::Dword, {}, 0, 999, std::nullopt},
       CharFieldCfg{"剩余属性点", 0x274, 0, CharKind::Word, {}, 0, 65535, std::nullopt},
       CharFieldCfg{"剩余技能点", 0x278, 0, CharKind::Word, {}, 0, 65535, std::nullopt},
   };
@@ -205,11 +176,10 @@ std::string trim_name(const std::string& s) {
 }
 }  // namespace
 
-std::vector<std::pair<std::string, uintptr_t>> locate_by_offsets(ProcessMemory& mem,
-                                                                 unsigned int pid,
-                                                                 const std::string& module,
-                                                                 bool strict_filter) {
-  std::vector<std::pair<std::string, uintptr_t>> result;
+std::vector<LocatedMember> locate_by_offsets(ProcessMemory& mem, unsigned int pid,
+                                             const std::string& module, bool strict_filter,
+                                             const std::vector<CharacterTarget>& retained_targets) {
+  std::vector<LocatedMember> result;
   auto base_opt = ProcessMemory::find_module_base(pid, module);
   if (!base_opt) return result;
   uintptr_t base = *base_opt;
@@ -225,33 +195,82 @@ std::vector<std::pair<std::string, uintptr_t>> locate_by_offsets(ProcessMemory& 
   uint32_t scan_lo = offsets.front();
   uint32_t scan_hi = offsets.back() + kScanMargin;
 
+  std::map<uintptr_t, uintptr_t> verified_slots;
+  std::set<uintptr_t> verified_addresses;
+  for (const auto& target : retained_targets) {
+    try {
+      require_character_target(mem, target, target.session);
+      verified_slots.emplace(target.slot_address, target.address);
+      verified_addresses.insert(target.address);
+    } catch (const std::exception&) {
+      // A stale identity never grants an exception to the normal discovery filter.
+    }
+  }
+  std::set<uintptr_t> seen_addresses;
   std::set<std::string> seen;  // 同名槽位合并(保留首次)
   for (uint32_t off = scan_lo; off <= scan_hi; off += 4) {
     try {
       unsigned int edi = mem.read_u_int32(base + off);
-      if (!(edi > 0x10000 && edi < 0xFFFFFF00)) continue;
-      uintptr_t struct_base = edi + 0x28;               // 结构体 = EDI + 0x28
+      if (!(edi > 0x10000 && edi < 0xFFFFFF00)) {
+        continue;
+      }
+      uintptr_t struct_base = edi + 0x28;  // 结构体 = EDI + 0x28
+      const auto verified_slot = verified_slots.find(base + off);
+      const bool retained =
+          verified_slot != verified_slots.end() && verified_slot->second == struct_base;
+      if (!retained && verified_addresses.count(struct_base) != 0u) {
+        continue;
+      }
+      if (seen_addresses.count(struct_base) != 0u) {
+        continue;
+      }
       unsigned int np = mem.read_u_int32(struct_base);  // 姓名指针 @ +0x00
-      if (!(np > 0x10000 && np < 0xFFFFFF00)) continue;
+      if (!(np > 0x10000 && np < 0xFFFFFF00)) {
+        continue;
+      }
       auto s_opt = mem.read_string_gbk(np, 40, 936);
-      if (!s_opt) continue;
+      if (!s_opt) {
+        continue;
+      }
       std::string name = trim_name(*s_opt);  // 名字字段常带尾部空格,先 trim
-      if (name.empty()) continue;
+      if (name.empty()) {
+        continue;
+      }
+      // 别名与姓名相邻(+0x04 字符串指针)。扶苏为 player, 其余队友为拼音;
+      // 读取失败时留空, 由 UI 用占位符显示, 不影响成员定位。
+      std::string alias;
+      unsigned int ap = mem.read_u_int32(struct_base + 0x04);  // 别名指针 @ +0x04
+      if (ap > 0x10000 && ap < 0xFFFFFF00) {
+        auto a_opt = mem.read_string_gbk(ap, 40, 936);
+        if (a_opt) {
+          alias = trim_name(*a_opt);
+        }
+      }
       // 白名单过滤(开关控制):名字必须是 16 个可选队友之一
       // (排除 NPC/杂物/脏数据;游戏槽位会随存档换人,不能按偏移写死身份)。
       // 关闭时不过滤(可能识别出其他角色,UI 上有开关+警告)。
-      if (strict_filter && !known_members().count(name)) continue;
+      if (strict_filter && !retained && known_members().count(name) == 0u) {
+        continue;
+      }
       // 有效角色校验:等级 1-99(排除空槽残留)。
       // 生命/精气不校验:阵亡(hp=0)或被修改器改大(>99999)都是正常状态,
       // 之前的上下限过滤会把这类成员从列表里挤掉(如只剩 3 人)。
       if (strict_filter) {
         unsigned int lvl = mem.read_u_int32(struct_base + 0x0C);
-        if (!(lvl >= 1 && lvl <= 99)) continue;
+        if (!(lvl >= 1 && lvl <= 99)) {
+          continue;
+        }
       }
       // 同名槽位合并(保留首次)
-      if (seen.count(name)) continue;
-      seen.insert(name);
-      result.emplace_back(name, struct_base);
+      if (!retained && seen.count(name) != 0u) {
+        continue;
+      }
+      // Remembered edited names must not hide a newly discovered member of that name.
+      if (!retained) {
+        seen.insert(name);
+      }
+      seen_addresses.insert(struct_base);
+      result.push_back(LocatedMember{name, alias, struct_base, base + off});
     } catch (...) {
       continue;
     }
@@ -325,6 +344,99 @@ std::vector<std::string> probe_slot_names(ProcessMemory& mem, unsigned int pid,
 // ---------------------------------------------------------------------------
 // 字段读写
 // ---------------------------------------------------------------------------
+CharacterTarget capture_character_target(ProcessMemory& memory, uintptr_t slot_address,
+                                         uintptr_t address, uint64_t session) {
+  if (!memory.is_open() || !memory.is_process_alive()) {
+    throw std::runtime_error("游戏进程已退出，请重新初始化");
+  }
+  if (slot_address < 0x10000 || address < 0x10028 || address > 0xffffffffULL - 0x400 ||
+      memory.read_u_int32(slot_address) != address - 0x28) {
+    throw std::runtime_error("队伍槽位已变化，请重新读取人物属性");
+  }
+  CharacterTarget target;
+  target.process_id = memory.target_pid();
+  target.process_creation = memory.process_creation_time();
+  target.session = session;
+  target.address = address;
+  target.slot_address = slot_address;
+  target.name_pointer = memory.read_u_int32(address);
+  target.alias_pointer = memory.read_u_int32(address + 4);
+  const auto name = memory.read_string_gbk(target.name_pointer, 40, 936);
+  if (!name || trim_name(*name).empty()) {
+    throw std::runtime_error("人物身份不可读，请重新读取人物属性");
+  }
+  target.name = trim_name(*name);
+  if (target.alias_pointer != 0 && target.alias_pointer != 0xffffffffu) {
+    unsigned char first_byte = 0;
+    if (!memory.read_buf(target.alias_pointer, &first_byte, 1)) {
+      throw std::runtime_error("人物别名不可读，请重新读取人物属性");
+    }
+    const auto alias = memory.read_string_gbk(target.alias_pointer, 40, 936);
+    if (first_byte != 0 && !alias) {
+      throw std::runtime_error("人物别名不可读，请重新读取人物属性");
+    }
+    target.alias = alias ? trim_name(*alias) : "";
+  }
+  if (memory.read_u_int32(slot_address) != address - 0x28 ||
+      memory.read_u_int32(address) != target.name_pointer ||
+      memory.read_u_int32(address + 4) != target.alias_pointer) {
+    throw std::runtime_error("读取期间人物已变化，请重新读取人物属性");
+  }
+  return target;
+}
+
+void require_character_target(ProcessMemory& memory, const CharacterTarget& target,
+                              uint64_t session) {
+  if (session != target.session || memory.target_pid() != target.process_id ||
+      memory.process_creation_time() != target.process_creation) {
+    throw std::runtime_error("人物属于上次连接，请重新读取人物属性");
+  }
+  const auto current =
+      capture_character_target(memory, target.slot_address, target.address, session);
+  if (current.name_pointer != target.name_pointer ||
+      current.alias_pointer != target.alias_pointer || current.name != target.name ||
+      current.alias != target.alias) {
+    throw std::runtime_error("人物身份已变化，请重新读取人物属性");
+  }
+}
+
+void restore_character_numeric_fields(ProcessMemory& memory, const CharacterTarget& target,
+                                      uint64_t session,
+                                      std::map<std::string, CharValue>& originals) {
+  require_character_target(memory, target, session);
+  std::string failures;
+  for (auto entry = originals.begin(); entry != originals.end();) {
+    const auto field = std::find_if(char_fields().begin(), char_fields().end(),
+                                    [&](const auto& value) { return value.label == entry->first; });
+    try {
+      if (field == char_fields().end() || field->kind == CharKind::StringPtr || !field->writable) {
+        throw std::runtime_error("Invalid numeric restoration field");
+      }
+      const auto& value = entry->second;
+      if (field->kind == CharKind::Word) {
+        memory.write_word(target.address + field->offset_lo, static_cast<uint16_t>(value.lo));
+      } else {
+        memory.write_u_int32(target.address + field->offset_lo, static_cast<uint32_t>(value.lo));
+        if (field->kind == CharKind::Pair) {
+          memory.write_u_int32(target.address + field->offset_hi, static_cast<uint32_t>(value.hi));
+        }
+      }
+      const auto restored = read_char_field(memory, target.address, *field);
+      if (!restored || restored->lo != value.lo ||
+          (field->kind == CharKind::Pair && restored->hi != value.hi)) {
+        throw std::runtime_error("Character snapshot restoration verification failed");
+      }
+      entry = originals.erase(entry);
+    } catch (const std::exception&) {
+      failures += entry->first + " ";
+      ++entry;
+    }
+  }
+  if (!failures.empty()) {
+    throw std::runtime_error("人物原值恢复失败，已保留备份供重试：" + failures);
+  }
+}
+
 std::optional<CharValue> read_char_field(ProcessMemory& mem, uintptr_t base,
                                          const CharFieldCfg& f) {
   try {
@@ -337,12 +449,21 @@ std::optional<CharValue> read_char_field(ProcessMemory& mem, uintptr_t base,
     }
     if (f.kind == CharKind::StringPtr) {
       uintptr_t ptr = mem.read_u_int32(base + f.offset_lo);
-      if (ptr == 0 || ptr == 0xFFFFFFFF) {
-        v.str = "未知";
+      if (ptr < 0x10000 || ptr > 0xfffffffeu - 100) {
+        return std::nullopt;
+      }
+      unsigned char first_byte = 0;
+      if (!mem.read_buf(ptr, &first_byte, 1)) {
+        return std::nullopt;
+      }
+      if (first_byte == 0) {
         return v;
       }
       auto s = mem.read_string_gbk(ptr, 100, 936);
-      v.str = (s && !s->empty()) ? *s : "未知";
+      if (!s) {
+        return std::nullopt;
+      }
+      v.str = *s;
       return v;
     }
     if (f.kind == CharKind::Word) {
@@ -360,32 +481,39 @@ std::optional<CharValue> read_char_field(ProcessMemory& mem, uintptr_t base,
 bool write_char_field(ProcessMemory& mem, uintptr_t base, const CharFieldCfg& f,
                       const CharValue& v) {
   try {
+    if (!f.writable || validate_value(f, v)) {
+      return false;
+    }
     if (f.kind == CharKind::Pair) {
       mem.write_u_int32(base + f.offset_lo, static_cast<unsigned int>(v.lo));
       mem.write_u_int32(base + f.offset_hi, static_cast<unsigned int>(v.hi));
       return true;
     }
     if (f.kind == CharKind::StringPtr) {
-      // 字符串原地写。计划 P1/P2(#10): "上限 50 字符"不代表目标 buffer 有 50 字符容量 ——
-      // 旧实现无条件写最多 101 字节, 旧字符串只分配了很小空间时会覆盖相邻堆对象。
-      // 保守策略: 只写"不超过当前字符串实际长度"的内容(装得下才写), 硬上限 100 字节。
       uintptr_t ptr = mem.read_u_int32(base + f.offset_lo);
-      if (ptr == 0 || ptr == 0xFFFFFFFF) return false;
-      const size_t kMaxStringBytes = 100;  // 50 个汉字
-      size_t curLen = 0;
-      try {
-        auto opt = mem.read_string_gbk(ptr, kMaxStringBytes + 1, 936);
-        curLen = opt ? opt->size() : 0;
-      } catch (...) {
-        curLen = 0;  // 读不到现值 -> 按最小容量处理
+      if (ptr < 0x10000 || ptr > 0xfffffffeu - 100) {
+        return false;
       }
-      const size_t limit = std::min(curLen, kMaxStringBytes);
-      std::string data;
-      for (uint32_t cp : utf8_to_codepoints(v.str)) {
-        std::string chb = gbk_encode_one(cp);
-        if (data.size() + chb.size() > limit) break;
-        data += chb;
+      // Capacity is the remote GBK byte length, never the decoded UTF-8 length.
+      constexpr size_t maximum_string_bytes = 100;
+      size_t capacity = 0;
+      for (; capacity <= maximum_string_bytes; ++capacity) {
+        unsigned char byte = 0;
+        if (!mem.read_buf(ptr + capacity, &byte, 1)) {
+          return false;
+        }
+        if (byte == 0) {
+          break;
+        }
       }
+      if (capacity > maximum_string_bytes) {
+        return false;
+      }
+      auto encoded = encode_character_string(v.str);
+      if (!encoded || encoded->size() > capacity) {
+        return false;
+      }
+      std::string data = std::move(*encoded);
       data.push_back('\0');
       mem.write(ptr, std::vector<unsigned char>(data.begin(), data.end()));
       return true;
@@ -404,26 +532,48 @@ bool write_char_field(ProcessMemory& mem, uintptr_t base, const CharFieldCfg& f,
 
 std::optional<std::string> validate_value(const CharFieldCfg& f, const CharValue& v) {
   if (f.kind == CharKind::StringPtr) {
-    if (v.str.size() > 50) return f.label + ":字符串长度不能超过 50";
+    if (f.label == "姓名" && v.str.find_first_not_of(" \t\r\n") == std::string::npos) {
+      return f.label + ":姓名不能为空";
+    }
+    if (f.label == "别名" && !v.str.empty() &&
+        v.str.find_first_not_of(" \t\r\n") == std::string::npos) {
+      return f.label + ":别名不能仅包含空白字符";
+    }
+    if (v.str.size() > 50) {
+      return f.label + ":字符串长度不能超过 50";
+    }
+    if (!encode_character_string(v.str)) {
+      return f.label + ":必须是游戏可以完整表示的 GBK 字符";
+    }
     return std::nullopt;
   }
   if (f.kind == CharKind::Enum) {
-    if (!f.enum_map.count(v.lo)) return f.label + ":无效选项";
+    if (f.enum_map.count(v.lo) == 0) {
+      return f.label + ":无效选项";
+    }
     return std::nullopt;
   }
   if (f.kind == CharKind::Pair) {
-    if (f.min && (v.lo < *f.min || v.hi < *f.min))
+    if (f.min && (v.lo < *f.min || v.hi < *f.min)) {
       return f.label + ":不能小于 " + std::to_string(*f.min);
-    if (f.max && (v.lo > *f.max || v.hi > *f.max))
+    }
+    if (f.max && (v.lo > *f.max || v.hi > *f.max)) {
       return f.label + ":不能大于 " + std::to_string(*f.max);
+    }
     // 经验的 lo/hi 是"当前经验/下一级经验", 当前>下一级是合法改法(2026-10-17 用户
     // 要求去掉该校验); 其余成对字段(攻击/防御 min/max)保留此校验。
-    if (v.lo > v.hi && f.label != "经验") return f.label + ":下限不能大于上限";
+    if (v.lo > v.hi && f.label != "经验") {
+      return f.label + ":下限不能大于上限";
+    }
     return std::nullopt;
   }
   // dword / word
-  if (f.min && v.lo < *f.min) return f.label + ":不能小于 " + std::to_string(*f.min);
-  if (f.max && v.lo > *f.max) return f.label + ":不能大于 " + std::to_string(*f.max);
+  if (f.min && v.lo < *f.min) {
+    return f.label + ":不能小于 " + std::to_string(*f.min);
+  }
+  if (f.max && v.lo > *f.max) {
+    return f.label + ":不能大于 " + std::to_string(*f.max);
+  }
   return std::nullopt;
 }
 
@@ -431,7 +581,9 @@ std::map<std::string, CharValue> read_all_char(ProcessMemory& mem, uintptr_t bas
   std::map<std::string, CharValue> out;
   for (const auto& f : char_fields()) {
     auto v = read_char_field(mem, base, f);
-    if (v) out[f.label] = *v;
+    if (v) {
+      out[f.label] = *v;
+    }
   }
   return out;
 }
@@ -440,7 +592,9 @@ std::map<std::string, CharValue> read_global_char(ProcessMemory& mem, uintptr_t 
   std::map<std::string, CharValue> out;
   for (const auto& f : global_fields()) {
     auto v = read_char_field(mem, base, f);
-    if (v) out[f.label] = *v;
+    if (v) {
+      out[f.label] = *v;
+    }
   }
   return out;
 }

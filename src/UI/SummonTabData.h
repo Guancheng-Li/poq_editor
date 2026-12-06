@@ -5,9 +5,8 @@
 
 namespace poq {
 
-struct App;
+struct SummonTabState;
 
-extern const char* kSummonMonNames[10];
 extern const char* kSummonAssassinNames[2];
 
 struct SummonCatUi {
@@ -16,7 +15,7 @@ struct SummonCatUi {
 };
 
 const std::vector<SummonCatUi>& summon_qin_cats();
-std::vector<std::string> make_mon_labels(const char* const* names, int count);
-std::string summon_current_selection(const App& app);
+std::vector<std::string> make_mon_labels();
+std::string summon_current_selection(const SummonTabState& summon);
 
 }  // namespace poq

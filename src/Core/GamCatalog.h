@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -22,6 +23,7 @@ public:
   /// 从候选路径加载; 返回是否成功。
   static bool load(const std::vector<std::string>& candidate_paths, GamCatalog& out);
   bool load_file(const std::string& path);
+  bool load_bytes(const uint8_t* data, size_t size);
 };
 
 /// 场景全名目录(由 tools/build_scene_catalog.py 从世界档场景表生成)。
@@ -38,6 +40,7 @@ public:
   /// 从候选路径加载一个可用的; 返回成功。
   static bool load(const std::vector<std::string>& candidates, SceneCatalog& out);
   bool load_file(const std::string& path);
+  bool load_bytes(const uint8_t* data, size_t size);
   /// 容器别名 -> 匹配的场景全路径; 无匹配返回空。
   std::string match_path(const std::string& alias) const;
 };
@@ -49,6 +52,7 @@ public:
   std::map<std::string, std::string> map;  // alias -> 中文(UTF-8)
   static bool load(const std::vector<std::string>& candidates, ItemNames& out);
   bool load_file(const std::string& path);
+  bool load_bytes(const uint8_t* data, size_t size);
   /// 别名查中文; 无则返回空串。
   std::string cn(const std::string& alias) const;
 };

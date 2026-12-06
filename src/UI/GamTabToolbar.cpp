@@ -45,7 +45,7 @@ void render_gam_create_row(App& app) {
   ImGui::SameLine();
   ImGui::SetNextItemWidth(cat_w);
   if (ImGui::BeginCombo("##cat", cat_preview)) {
-    if (!app.gam().gam_cat_loaded) ImGui::TextDisabled("缺少 gam_catalog.bin");
+    if (!app.gam().gam_cat_loaded) ImGui::TextDisabled("内置物品目录加载失败");
     for (int i = 0; i < static_cast<int>(app.gam().gam_catalog.cats.size()); ++i)
       if (ImGui::Selectable(app.gam().gam_catalog.cats[static_cast<size_t>(i)].c_str(),
                             i == app.gam().gam_sel_cat))

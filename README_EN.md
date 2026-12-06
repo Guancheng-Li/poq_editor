@@ -19,9 +19,16 @@ Win32, and DirectX 11**.
 
 1. Start the game (`POQ.EXE`).
 2. Run `PoqEditor.exe` as administrator.
-3. Choose the game process from the process list and select **Initialize**.
-4. Select and drop an item in the game, then use the **Item Editor** tab to read,
-   edit, and save its properties.
+3. Choose the game process and select **Initialize** to connect and load character
+   attributes and prepare item event tracking. No held item is required. **Read Attributes** in the character tab
+   refreshes the current process data without initializing it again.
+4. After initialization, pick up an inventory item and keep it on the cursor.
+   Switch out of the game and select **Read Attributes** in the **Item Editor**.
+   Reading uses the recorded position event without clearing it or starting a timer;
+   ordinary hover getters cannot replace the recorded object. Then edit and save.
+   Item capture requires initialization; a failed item read keeps the process
+   connected for character editing.
+5. Drop and pick up the edited item in the game to apply its changed properties.
 
 ## Building
 
@@ -40,6 +47,30 @@ the `backends` directory.
 
 The project uses C++17, Win32, and Direct3D 11. No other third-party library is
 distributed with this repository.
+
+The repository ships a sanitized `build.bat.example`. Copy it to a local
+`build.bat` and configure `CMAKE_EXE`, `VS_GENERATOR`, `IMGUI_DIR`, `SZIP`,
+`CLANG_FMT`, `CLANG_TIDY`, and `GAM_SAVE_RT_SAMPLE` through the environment,
+or replace the corresponding `PATH_TO_*` placeholders. The local `build.bat`
+is not tracked and must not be committed.
+
+The `.example` extension is not executable as a batch file and normally opens
+in a text editor. Copy it and rename it to `build.bat` before running it.
+
+```bat
+build.bat
+build.bat release
+build.bat pack
+```
+
+The default is a fast Release build with `/O2`, `/MT`, and strict warnings,
+without `/GL` or `/LTCG`. `release` enables full optimization without packaging;
+`pack` enables it and creates the archive. All modes output
+`build\Release\PoqEditor.exe`. Switching optimization modes recompiles affected
+targets.
+
+For direct CMake configuration elsewhere, full optimization defaults to enabled;
+pass `-DPOQ_ENABLE_LTCG=OFF` to disable it:
 
 ```bat
 cmake -S . -B build -A x64 -DIMGUI_DIR=C:\path\to\imgui

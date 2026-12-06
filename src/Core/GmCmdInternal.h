@@ -2,10 +2,12 @@
 // GmCmd 子模块共享声明(实现分散在 GmCmdUtil/Remote/capture.cpp).
 
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <string>
 #include <vector>
+
 #include "Core/GmCmd.h"
 #include "Native/ProcessMemory.h"
 
@@ -43,6 +45,7 @@ const std::regex& re_look_obj();
 
 uint32_t get_level(Ctx& ctx);
 bool set_level(Ctx& ctx, uint32_t lv);
+void write_permissions(Ctx& ctx, uint32_t level);
 uint32_t read_rights(Ctx& ctx);
 
 struct DispatchResult {
@@ -59,10 +62,11 @@ std::string read_first_alias(Ctx& ctx);
 int fix_wizard_lst(Ctx& ctx, bool verbose, std::string& log);
 void ensure_gm(Ctx& ctx);
 void silent_prepare(Ctx& ctx);
+void refresh_context(Ctx& ctx);
+std::recursive_mutex& command_mutex();
+void require_dispatch_success(const DispatchResult& result);
 
 bool look_stats_complete(const std::string& text);
-std::string capture_obj_list(Ctx& ctx);
-std::optional<std::string> capture130_text(Ctx& ctx, bool want_objs, double timeout_sec);
-std::string capture_steam_text(Ctx& ctx, bool is_look);
+CaptureResult capture_fresh_output(Ctx& ctx, const std::string& kind);
 
 }  // namespace poq::gm_cmd::detail

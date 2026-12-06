@@ -1,12 +1,17 @@
 // 主窗口 —— F12 调试 Tab：内存查看 / 偏移设置。
 
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
+
 #include "imgui.h"
+
+#include "UI/ApiChar.h"
 #include "UI/App.h"
 #include "UI/AppCfgState.h"
 #include "UI/AppItemState.h"
+#include "UI/NumericInput.h"
 
 namespace poq {
 
@@ -14,12 +19,13 @@ void render_mem_tab(App& app) {
   ImGui::Text("地址(0x...)");
   ImGui::SameLine();
   ImGui::SetNextItemWidth(180);
-  ImGui::InputText("##addr", app.item().raw_addr, sizeof(app.item().raw_addr));
+  input_integer_text("##addr", app.item().raw_addr, sizeof(app.item().raw_addr), 0, UINT32_MAX, 0,
+                     IntegerTextFormat::Hexadecimal);
   ImGui::SameLine(0, 20);
   ImGui::Text("长度");
   ImGui::SameLine();
-  ImGui::SetNextItemWidth(70);
-  ImGui::InputText("##size", app.item().raw_size, sizeof(app.item().raw_size));
+  ImGui::SetNextItemWidth(150);
+  input_integer_text("##size", app.item().raw_size, sizeof(app.item().raw_size), 1, 4000, 64);
   ImGui::SameLine(0, 20);
   if (ImGui::Button("读取")) on_raw_read(app);
   ImGui::SameLine();
@@ -53,22 +59,34 @@ void render_cfg_tab(App& app) {
     ImGui::SetNextItemWidth(300);
     ImGui::InputText(("##cfg" + std::string(label)).c_str(), buf, buflen);
   };
+  auto numeric_row = [&](const char* label, char* buffer, size_t buffer_size,
+                         IntegerTextFormat format = IntegerTextFormat::Hexadecimal,
+                         int64_t minimum = 0, int64_t maximum = UINT32_MAX) {
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(0, 12);
+    ImGui::SetNextItemWidth(300);
+    input_integer_text(("##cfg" + std::string(label)).c_str(), buffer, buffer_size, minimum,
+                       maximum, 0, format);
+  };
 
   ImGui::Separator();
   row("注入模块 (hook.module)", app.cfg().cfg_module, sizeof(app.cfg().cfg_module));
-  row("注入偏移 (hook.offset, 0x...)", app.cfg().cfg_offset, sizeof(app.cfg().cfg_offset));
+  numeric_row("注入偏移 (hook.offset, 0x...)", app.cfg().cfg_offset, sizeof(app.cfg().cfg_offset));
   row("原指令字节 (hook.aob)", app.cfg().cfg_aob, sizeof(app.cfg().cfg_aob));
-  row("重量偏移 (hook.weight_offset, 0x...)", app.cfg().cfg_weight_offset,
-      sizeof(app.cfg().cfg_weight_offset));
-  row("重量上限 (hook.weight_max)", app.cfg().cfg_weight_max, sizeof(app.cfg().cfg_weight_max));
-  row("物品基址调整 (item_base_adjust)", app.cfg().cfg_item_adjust,
-      sizeof(app.cfg().cfg_item_adjust));
-  row("属性头偏移 (attr_list.head_offset, 0x...)", app.cfg().cfg_head, sizeof(app.cfg().cfg_head));
-  row("节点 next 偏移 (0x...)", app.cfg().cfg_next, sizeof(app.cfg().cfg_next));
-  row("节点 ID 偏移 (0x...)", app.cfg().cfg_id, sizeof(app.cfg().cfg_id));
-  row("节点 color 偏移 (0x...)", app.cfg().cfg_color, sizeof(app.cfg().cfg_color));
-  row("节点 precent 偏移 (0x...)", app.cfg().cfg_precent, sizeof(app.cfg().cfg_precent));
-  row("节点 value 偏移 (0x...)", app.cfg().cfg_value, sizeof(app.cfg().cfg_value));
+  numeric_row("重量偏移 (hook.weight_offset, 0x...)", app.cfg().cfg_weight_offset,
+              sizeof(app.cfg().cfg_weight_offset));
+  numeric_row("重量上限 (hook.weight_max)", app.cfg().cfg_weight_max,
+              sizeof(app.cfg().cfg_weight_max), IntegerTextFormat::Decimal);
+  numeric_row("物品基址调整 (item_base_adjust)", app.cfg().cfg_item_adjust,
+              sizeof(app.cfg().cfg_item_adjust), IntegerTextFormat::Decimal,
+              std::numeric_limits<int>::lowest(), (std::numeric_limits<int>::max)());
+  numeric_row("属性头偏移 (attr_list.head_offset, 0x...)", app.cfg().cfg_head,
+              sizeof(app.cfg().cfg_head));
+  numeric_row("节点 next 偏移 (0x...)", app.cfg().cfg_next, sizeof(app.cfg().cfg_next));
+  numeric_row("节点 ID 偏移 (0x...)", app.cfg().cfg_id, sizeof(app.cfg().cfg_id));
+  numeric_row("节点 color 偏移 (0x...)", app.cfg().cfg_color, sizeof(app.cfg().cfg_color));
+  numeric_row("节点 precent 偏移 (0x...)", app.cfg().cfg_precent, sizeof(app.cfg().cfg_precent));
+  numeric_row("节点 value 偏移 (0x...)", app.cfg().cfg_value, sizeof(app.cfg().cfg_value));
 
   ImGui::Separator();
   if (ImGui::Button("保存配置并应用")) on_save_cfg(app);

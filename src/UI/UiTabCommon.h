@@ -8,7 +8,9 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
 #include "imgui.h"
+
 #include "Core/GamFile.h"
 #include "Core/ItemData.h"
 #include "Core/TextCodec.h"
@@ -16,4 +18,5 @@
 #include "UI/AppCfgState.h"
 #include "UI/AppGamState.h"
 #include "UI/GamTabLogic.h"
+#include "UI/UiAffixColor.h"
 #include "UI/UiText.h"

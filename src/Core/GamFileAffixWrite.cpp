@@ -1,15 +1,9 @@
 // GamFile —— 词条与 G_Info 同步 / 写回(从 GamFileAffix 拆出)。
-#include <cstring>
 #include "Core/GamFile.h"
 #include "Core/ItemData.h"
+#include "Core/SaveAffixNode.h"
 
 namespace poq {
-
-static uint32_t float_to_bits(float f) {
-  uint32_t v;
-  std::memcpy(&v, &f, 4);
-  return v;
-}
 
 bool GamItem::sync_affixes_from_g_info() {
   if (!has_affixes) return false;
@@ -53,6 +47,7 @@ bool GamItem::sync_affixes_from_g_info() {
     nd.color = col;
     nd.value = v;
     nd.c = defC(id);
+    // reserved14/20/28 保持 0: 这是"新建节点"路径(来自 G_Info 文本), 没有原字节可继承。
     bool always = false;
     for (int x : kAlwaysPct)
       if (x == id) always = true;
@@ -307,25 +302,35 @@ bool GamItem::set_affixes(const std::vector<AffixNode>& list) {
     out.push_back(static_cast<uint8_t>((e >> 24) & 0xFF));
   };
   putDw(static_cast<uint32_t>(list.size()));
-  for (const auto& nd : list) {
-    putDw(0x2Cu);
-    putDw(0xFFFFFFFFu);
-    putDw(static_cast<uint32_t>(nd.id));
-    putDw(nd.active);
-    putDw(nd.color);
-    putDw(0);
-    putDw(float_to_bits(nd.a));
-    putDw(float_to_bits(nd.value));
-    putDw(0);
-    putDw(float_to_bits(nd.c));
-    putDw(0);
+  for (const auto& node : list) {
+    save_affix::append_node(out, node);
   }
   putDw(static_cast<uint32_t>(out.size()) + 4);  // 内容长度(含本 dword)
   content = std::move(out);
   invalidate_g_info_cache();
   affixes = list;
-  affix_tail = 4 + 44 * list.size() + 4;
+  affix_tail = 4 + save_affix::kNodeSize * list.size() + 4;
   has_affixes = true;
+  dirty = true;
+  return true;
+}
+
+// 只改已有节点: 节点数不变 -> 逐节点原地写 44 字节, 前面的 G_Info 和末尾长度字段都不动。
+// 记录长度不变, 保存时走等长就地重写, 不会触发 G_Info 补空格那一套。
+bool GamItem::patch_affixes(const std::vector<AffixNode>& list) {
+  if (!has_affixes || affix_tail < 8 || affix_tail > content.size()) {
+    return false;
+  }
+  if (list.size() != affixes.size()) return false;      // 结构变化要整链重编
+  const size_t base = content.size() - affix_tail + 4;  // 跳过 count dword
+  if (list.size() > (affix_tail - 8) / save_affix::kNodeSize) {
+    return false;
+  }
+  for (size_t node_index = 0; node_index < list.size(); ++node_index) {
+    const size_t offset = base + save_affix::kNodeSize * node_index;
+    save_affix::patch_node(content.data() + offset, list[node_index]);
+  }
+  affixes = list;
   dirty = true;
   return true;
 }

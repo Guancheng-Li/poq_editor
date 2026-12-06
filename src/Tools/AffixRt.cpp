@@ -10,9 +10,10 @@
 // 输出(汇总行):
 //   语料 520 件:  完全一致 454  仅系数不同 0  结构不同 66  重建不自洽 0  长度字段错 0
 //
-// 说明: 仓库不含 .gam 语料, 由维护者本地提供路径; 基线数字见 docs/affix_regression.md。
+// 说明: 仓库不含 .gam 语料, 由维护者本地提供路径; 基线数字见 docs/20261027_affix_regression.md。
 
 #include <windows.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -20,7 +21,9 @@
 #include <map>
 #include <string>
 #include <vector>
+
 #include "Core/GamFile.h"
+#include "Core/GamFileInternal.h"
 
 namespace {
 
@@ -97,6 +100,7 @@ struct Tally {
   int cntBad = 0;
   int lenBad = 0;
   int loadFail = 0;
+  int patchBad = 0;  // 节点补丁路径改动了目标节点以外的字节
 };
 
 struct Baseline {
@@ -139,6 +143,12 @@ static int check_baseline(const Tally& t, const Baseline& b) {
     std::printf("基线校验失败: 有 %d 个 .gam 加载失败\n", t.loadFail);
     return 2;
   }
+  // 节点补丁路径把内容写坏了: 这是本次构建的真实缺陷, 与历史文本重建口径无关,
+  // 必须让基线校验失败, 否则工具会在节点写坏时照样打印"通过"。
+  if (t.patchBad != 0) {
+    std::printf("基线校验失败: 节点补丁路径往返不一致 %d 件, 期望 0\n", t.patchBad);
+    return 2;
+  }
   if (b.items >= 0 && t.items != b.items) {
     std::printf("基线校验失败: 语料件数 %d, 期望 %d (语料路径是否完整?)\n", t.items, b.items);
     return 2;
@@ -159,8 +169,9 @@ static int check_baseline(const Tally& t, const Baseline& b) {
     std::printf("基线校验失败: 完全一致 %d, 期望 %d\n", t.same, b.same);
     return 2;
   }
-  std::printf("基线校验通过 (完全一致 %d, 结构不同 %d 为历史口径, 见 docs/affix_regression.md)\n",
-              t.same, t.hard);
+  std::printf(
+      "基线校验通过 (完全一致 %d, 结构不同 %d 为历史口径, 见 docs/20261027_affix_regression.md)\n",
+      t.same, t.hard);
   return 0;
 }
 
@@ -197,7 +208,7 @@ int main(int argc, char** argv) {
         "      AffixRt.exe --check-baseline [基线.txt] <路径...>  (对照 "
         "data/py/affix_rt_baseline.txt)\n"
         "      AffixRt.exe --load-only <路径...>  (仅解析 .gam, 不做词条比对)\n"
-        "仓库不含语料, 请提供本地 .gam 路径; 指标口径见 docs/affix_regression.md\n");
+        "仓库不含语料, 请提供本地 .gam 路径; 指标口径见 docs/20261027_affix_regression.md\n");
     return 1;
   }
   if (checkBaseline && baselinePath.empty()) {
@@ -224,8 +235,9 @@ int main(int argc, char** argv) {
   }
 
   Tally t;
-  std::vector<std::string> samples;      // 结构不同样例
-  std::vector<std::string> coefSamples;  // 仅系数不同样例
+  std::vector<std::string> samples;       // 结构不同样例
+  std::vector<std::string> coefSamples;   // 仅系数不同样例
+  std::vector<std::string> patchSamples;  // 节点补丁路径改坏样例
   for (const std::string& g : gams) {
     poq::GamFile gf;
     std::string err;
@@ -244,7 +256,25 @@ int main(int argc, char** argv) {
         ++t.noarr;
         continue;
       }
+      // ① G_Info 文本重建路径(历史口径, 用于对照基线)
       auto k0 = keys(it.affixes);
+      // ② 节点补丁路径: 原封不动写回一次, 内容必须逐字节一致。
+      //    必须在 ① 之前做, 否则对比的是被 ① 重建过的数组。
+      {
+        std::vector<poq::GamItem::AffixNode> nodes = it.affixes;
+        std::vector<uint8_t> before = it.content;
+        const bool patched = it.patch_affixes(nodes);
+        if (!patched || before.size() != it.content.size() || before != it.content) {
+          ++t.patchBad;
+          if (patchSamples.size() < 6) {
+            char b[256];
+            std::snprintf(b, sizeof(b), "%s %s%s", gf.path.c_str(), it.alias.c_str(),
+                          patched ? "" : " (patch 返回 false)");
+            patchSamples.push_back(b);
+          }
+        }
+        it.dirty = false;  // 只是自检, 不参与后续统计
+      }
       it.sync_affixes_from_g_info();
       auto k1 = keys(it.affixes);
       // 自洽性: 重建后再解析一遍, 节点数应一致
@@ -308,14 +338,17 @@ int main(int argc, char** argv) {
   }
 
   if (loadOnly) {
-    std::printf("load-only: %d 个 .gam, %d 件物品, 加载失败 %d\n",
-                static_cast<int>(gams.size()), t.items, t.loadFail);
+    std::printf("load-only: %d 个 .gam, %d 件物品, 加载失败 %d\n", static_cast<int>(gams.size()),
+                t.items, t.loadFail);
     return t.loadFail ? 1 : 0;
   }
   std::printf(
       "语料 %d 件:  完全一致 %d  仅系数不同 %d  结构不同 %d  重建不自洽 %d  长度字段错 %d\n",
       t.items, t.same, t.soft, t.hard, t.cntBad, t.lenBad);
   if (t.noarr) std::printf("(其中 %d 件无词条数组, 不参与比对)\n", t.noarr);
+  std::printf("节点补丁路径往返不一致: %d 件%s\n", t.patchBad,
+              t.patchBad == 0 ? " (全部逐字节一致)" : "");
+  for (const auto& s : patchSamples) std::printf("  %s\n", s.c_str());
   if (t.loadFail) std::printf("(加载失败 %d 个文件)\n", t.loadFail);
   if (!coefSamples.empty()) {
     std::printf("--- 仅系数不同的样例 ---\n");
@@ -326,5 +359,7 @@ int main(int argc, char** argv) {
     for (const auto& s : samples) std::printf("%s\n", s.c_str());
   }
   if (checkBaseline) return check_baseline(t, baseline);
-  return 0;
+  // 普通模式同样要报真实失败: 节点补丁写坏内容是本次构建的缺陷, 不能只看历史口径
+  // 的文本重建统计(那一项本来就是"允许有差异"的基线)。
+  return t.patchBad == 0 ? 0 : 1;
 }

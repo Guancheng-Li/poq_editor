@@ -1,6 +1,6 @@
 #include <winver.h>
 
-// 与 Help.cpp 启动弹窗 Ver: YYMMDDv2 对齐(后缀 2 = POQ_VER_BUILD, CMake 配置时写入)
+// 文件版本和产品版本使用 CMake 配置的发布日期与修订号。
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION @POQ_VER_Y@,@POQ_VER_M@,@POQ_VER_D@,@POQ_VER_BUILD@
 PRODUCTVERSION @POQ_VER_Y@,@POQ_VER_M@,@POQ_VER_D@,@POQ_VER_BUILD@

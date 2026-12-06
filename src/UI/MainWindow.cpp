@@ -1,6 +1,14 @@
 ﻿// 秦殇物品修改器 (PoqEditor) —— 主窗口框架与 Tab 栏。
 
 #include "imgui.h"
+
+#include "UI/ApiChar.h"
+#include "UI/ApiGam.h"
+#include "UI/ApiGm.h"
+#include "UI/ApiH2.h"
+#include "UI/ApiMain.h"
+#include "UI/ApiSave.h"
+#include "UI/ApiSummon.h"
 #include "UI/App.h"
 
 namespace poq {
@@ -50,14 +58,16 @@ void render_main_window(App& app) {
   ImGui::BeginChild("tabarea", ImVec2(avail.x, tab_h));
   app.gm_visible = false;  // 每帧先复位,GM tab 渲染时置 true(周期刷新只在可见时跑)
   if (ImGui::BeginTabBar("maintabs")) {
-    if (ImGui::BeginTabItem("人物修改")) {
+    if (ImGui::BeginTabItem("use存档修改")) {
       app.cur_tab = 0;
-      render_char_tab(app);
+      render_save_tab(app);
       ImGui::EndTabItem();
     }
     if (ImGui::BeginTabItem("道具修改")) {
       app.cur_tab = 1;
       render_basic_fields(app);
+      ImGui::Separator();
+      render_attr_buttons(app);
       ImGui::Separator();
       float table_h = ImGui::GetContentRegionAvail().y;
       if (table_h < 60.0f) table_h = 60.0f;
@@ -79,25 +89,32 @@ void render_main_window(App& app) {
       render_h2_tab(app);
       ImGui::EndTabItem();
     }
-    if (ImGui::BeginTabItem("gam修改")) {
+    if (ImGui::BeginTabItem("gam存档修改")) {
       app.cur_tab = 5;
       render_gam_tab(app);
       ImGui::EndTabItem();
     }
     if (!app.hidden && ImGui::BeginTabItem("内存查看")) {
-      app.cur_tab = 6;
+      app.cur_tab = 7;
       render_mem_tab(app);
       ImGui::EndTabItem();
     }
     if (!app.hidden && ImGui::BeginTabItem("偏移设置")) {
-      app.cur_tab = 7;
+      app.cur_tab = 8;
       render_cfg_tab(app);
+      ImGui::EndTabItem();
+    }
+    if (!app.hidden && ImGui::BeginTabItem("人物修改（淘汰）")) {
+      app.cur_tab = 6;
+      render_char_tab(app);
       ImGui::EndTabItem();
     }
     ImGui::EndTabBar();
   }
   ImGui::EndChild();
 
+  // 顶栏按钮先于主 Tab 渲染; 用当帧最终选中的主 Tab 作为帮助页目标。
+  if (app.help_jump) app.help_tab = app.cur_tab;
   render_help_popup(app);
 
   // 状态栏

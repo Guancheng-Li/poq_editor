@@ -2,8 +2,13 @@
 // 目的: App.h 只留"数据成员 + 声明", 头文件更轻、依赖更少。
 
 #include "UI/App.h"
+
+#include <windows.h>
+
 #include <cstdio>
 #include <cstring>
+
+#include "Core/CatalogResourceIds.h"
 #include "Core/Characters.h"
 #include "Core/GameModder.h"
 #include "Core/ItemData.h"
@@ -15,6 +20,8 @@
 #include "UI/AppGamState.h"
 #include "UI/AppItemState.h"
 #include "UI/AppProcessState.h"
+#include "UI/AppSaveState.h"
+#include "UI/SummonTabState.h"
 
 namespace poq {
 
@@ -55,6 +62,20 @@ const AppProcessState& App::proc() const noexcept {
   return *proc_;
 }
 
+AppSaveState& App::save_state() noexcept {
+  return *save_;
+}
+const AppSaveState& App::save_state() const noexcept {
+  return *save_;
+}
+
+SummonTabState& App::summon_state() noexcept {
+  return *summon_;
+}
+const SummonTabState& App::summon_state() const noexcept {
+  return *summon_;
+}
+
 GameModder& App::modder() noexcept {
   return *modder_;
 }
@@ -65,10 +86,12 @@ const GameModder& App::modder() const noexcept {
 App::App()
     : cfg_(std::make_unique<AppCfgState>()),
       modder_(std::make_unique<GameModder>(cfg().cfg)),
-      gam_(std::make_unique<AppGamState>()),
-      char_(std::make_unique<AppCharState>()),
       item_(std::make_unique<AppItemState>()),
-      proc_(std::make_unique<AppProcessState>()) {
+      proc_(std::make_unique<AppProcessState>()),
+      char_(std::make_unique<AppCharState>()),
+      summon_(std::make_unique<SummonTabState>()),
+      gam_(std::make_unique<AppGamState>()),
+      save_(std::make_unique<AppSaveState>()) {
   cfg().basic_fields = cfg().cfg.current().basic_fields;
   rebuild_basic();
   char_state().char_widgets.assign(char_fields().size(), CharWidget());
@@ -77,7 +100,6 @@ App::App()
   for (const auto& kv : ItemData::percent_names()) item().percent_ids.push_back(kv.first);
   reload_cfg_buffers();
   std::snprintf(gm_count_buf, sizeof(gm_count_buf), "1");  // 执行次数默认 1
-  gam_->gam_last_dir = gam_load_prefs();
   status = "就绪。请以管理员身份运行,初始化后在游戏中拾起物品。";
 }
 
@@ -85,24 +107,18 @@ void App::ensure_gam_data_loaded() {
   AppGamState& g = gam();
   if (g.gam_data_load_tried) return;
   g.gam_data_load_tried = true;
-  if (g.gam_catalog.load({wide_to_utf8(app_dir_w() + L"\\gam_catalog.bin"),
-                          wide_to_utf8(app_dir_w() + L"\\data\\gam_catalog.bin"),
-                          wide_to_utf8(app_dir_w() + L"\\..\\..\\data\\gam_catalog.bin")},
-                         g.gam_catalog)) {
-    g.gam_cat_loaded = true;
-  }
-  if (g.gam_scene_cat.load({wide_to_utf8(app_dir_w() + L"\\scene_catalog.bin"),
-                            wide_to_utf8(app_dir_w() + L"\\data\\scene_catalog.bin"),
-                            wide_to_utf8(app_dir_w() + L"\\..\\..\\data\\scene_catalog.bin")},
-                           g.gam_scene_cat)) {
-    g.gam_scene_loaded = true;
-  }
-  if (g.gam_item_names.load({wide_to_utf8(app_dir_w() + L"\\item_names.bin"),
-                             wide_to_utf8(app_dir_w() + L"\\data\\item_names.bin"),
-                             wide_to_utf8(app_dir_w() + L"\\..\\..\\data\\item_names.bin")},
-                            g.gam_item_names)) {
-    g.gam_item_names_loaded = true;
-  }
+  const HMODULE executable = ::GetModuleHandleW(nullptr);
+  const auto load_catalog = [executable](int resource_id, auto& catalog) {
+    const HRSRC resource = ::FindResourceW(executable, MAKEINTRESOURCEW(resource_id), RT_RCDATA);
+    if (resource == nullptr) return false;
+    const HGLOBAL loaded = ::LoadResource(executable, resource);
+    if (loaded == nullptr) return false;
+    const auto* data = static_cast<const uint8_t*>(::LockResource(loaded));
+    return catalog.load_bytes(data, ::SizeofResource(executable, resource));
+  };
+  g.gam_cat_loaded = load_catalog(POQ_GAM_CATALOG_RESOURCE_ID, g.gam_catalog);
+  g.gam_scene_loaded = load_catalog(POQ_SCENE_CATALOG_RESOURCE_ID, g.gam_scene_cat);
+  g.gam_item_names_loaded = load_catalog(POQ_ITEM_NAMES_RESOURCE_ID, g.gam_item_names);
 }
 
 void App::ensure_process_list() {
@@ -113,6 +129,8 @@ void App::ensure_process_list() {
 
 void App::rebuild_basic() {
   AppItemState& it = item();
+  it.clear_current_snapshot();
+  it.loaded_target.reset();
   it.basic.clear();
   it.basic_enum_options.resize(cfg().basic_fields.size());
   for (size_t i = 0; i < cfg().basic_fields.size(); ++i)

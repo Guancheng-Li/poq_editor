@@ -3,6 +3,7 @@
 // 实现在 src/UI/UiText.cpp。
 
 #include <windows.h>
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -15,13 +16,6 @@ std::string to_lower(const std::string& s);
 std::string wide_to_utf8(const std::wstring& w);
 std::wstring utf8_to_wide(const std::string& s);
 std::wstring app_dir_w();
-
-void track_backup(const std::wstring& src, const std::wstring& bak);
-
-// 主循环里调用: 需要时弹出退出询问。
-void poll_exit_ask();
-// 退出时调用: 备份与原文件一致(即打开后没改过)的全部删除, 返回删除个数。
-int cleanup_unchanged_backups();
 
 // imgui 消息弹窗队列的消息体(替代系统 MessageBox:入队后主循环逐帧弹 imgui modal,
 // 样式与启动免责声明弹窗一致)。单文件单实例,全局队列保持 msg_box 调用点签名不变。
@@ -51,6 +45,7 @@ void ask_include_ident(App& app, const char* title, const std::string& body, con
                        const std::function<void(bool with_ident)>& on_choice);
 
 std::string open_file_dialog(const std::wstring& dir, const wchar_t* filter);
+std::wstring open_folder_dialog(const std::wstring& dir);
 std::string save_file_dialog(const std::wstring& dir, const wchar_t* filter);
 
 std::string hex8(uintptr_t a);

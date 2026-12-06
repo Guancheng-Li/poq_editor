@@ -11,11 +11,11 @@ namespace poq {
 /// 物品属性静态查表数据与显示串互转工具(对应 Python 的 item_data.py)。
 ///
 /// 所有映射提取自对齐的 Cheat Engine 表 DropDownList。属性名在界面与 JSON 中的
-/// 规范显示格式为 "十六进制：名字"(两位大写十六进制 + 全角冒号 + 名字),例如
-/// "3C：闪避率"。所有字符串均为 UTF-8。
+/// 规范显示格式为 "十六进制：名字"(至少两位大写十六进制 + 全角冒号 + 名字),例如
+/// "3C：闪避率"、"127：异常时间减少"。所有字符串均为 UTF-8。
 namespace ItemData {
 
-/// 非固定属性 ID -> 中文名(0x00..0x62,共 99 项)。
+/// 非固定属性 ID -> 中文名(装备 0x00..0x62,另有已确认的药品 ID)。
 const std::map<uint32_t, std::string>& attr_names();
 /// 属性颜色:值 -> 颜色名。
 const std::map<int, std::string>& color_names();

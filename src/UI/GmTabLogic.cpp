@@ -1,16 +1,21 @@
 // GM Tab —— gm_cmd.txt 解析、激活/执行/周期刷新逻辑。
 
 #include "UI/GmTabLogic.h"
+
 #include <windows.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
 #include "Core/GameModder.h"
 #include "Core/GmCmd.h"
 #include "Native/ProcessMemory.h"
+#include "UI/ApiChar.h"
+#include "UI/ApiGm.h"
 #include "UI/App.h"
 #include "UI/AppCfgState.h"
 
@@ -126,27 +131,30 @@ void gm_refresh_ready(App& app) {
   app.gm_active = ready;
 }
 
-static void gm_exec_finish(App& app, const std::string& cmd, int count) {
-  if (app.gm_history.empty() || app.gm_history.back() != cmd) {
-    app.gm_history.push_back(cmd);
-    if (app.gm_history.size() > 30) app.gm_history.erase(app.gm_history.begin());
-  }
-  app.gm_hist_idx = -1;
-  gm_refresh_ready(app);
-  app.set_status("已执行 " + std::to_string(count) + " 次命令：" + cmd);
+static void clear_gm_burst(App& app) {
   app.gm_exec_pending = false;
+  app.gm_exec_target.reset();
   app.gm_exec_cmd.clear();
   app.gm_exec_remaining = 0;
   app.gm_exec_total = 0;
   app.gm_exec_gap_accum = 0.0f;
 }
 
+static void gm_exec_finish(App& app, const std::string& cmd, int count) {
+  if (app.gm_history.empty() || app.gm_history.back() != cmd) {
+    app.gm_history.push_back(cmd);
+    if (app.gm_history.size() > 30) {
+      app.gm_history.erase(app.gm_history.begin());
+    }
+  }
+  app.gm_hist_idx = -1;
+  gm_refresh_ready(app);
+  app.set_status("已执行 " + std::to_string(count) + " 次命令：" + cmd);
+  clear_gm_burst(app);
+}
+
 static void gm_exec_abort(App& app, const std::string& msg) {
-  app.gm_exec_pending = false;
-  app.gm_exec_cmd.clear();
-  app.gm_exec_remaining = 0;
-  app.gm_exec_total = 0;
-  app.gm_exec_gap_accum = 0.0f;
+  clear_gm_burst(app);
   msg_box("执行失败", msg, MB_ICONERROR);
   append_gm_log(app, "执行失败：" + msg);
   app.set_status("执行失败：" + msg);
@@ -154,9 +162,13 @@ static void gm_exec_abort(App& app, const std::string& msg) {
 
 // 连发剩余次数; 与 python 一致每次间隔 100ms, 但不阻塞 UI 线程。
 static void tick_gm_exec_burst(App& app, float dt) {
-  if (!app.gm_exec_pending) return;
+  if (!app.gm_exec_pending) {
+    return;
+  }
   app.gm_exec_gap_accum += dt;
-  if (app.gm_exec_gap_accum < 0.1f) return;
+  if (app.gm_exec_gap_accum < 0.1f) {
+    return;
+  }
   app.gm_exec_gap_accum = 0.0f;
   try {
     ProcessMemory tmp_mem;
@@ -166,6 +178,9 @@ static void tick_gm_exec_burst(App& app, float dt) {
     const gm_cmd::GmVersion* ver = nullptr;
     resolve_gm_ctx(app, tmp_mem, mem, pid, rpg, exe, ver);
     gm_cmd::Ctx ctx{*mem, pid, rpg, exe, ver};
+    if (!app.gm_exec_target || !app.gm_exec_target->matches(gm_cmd::capture_command_target(ctx))) {
+      throw std::runtime_error("游戏进程或版本已变化，剩余连发命令已停止。");
+    }
     append_gm_log(app, gm_cmd::send(ctx, app.gm_exec_cmd));
     --app.gm_exec_remaining;
     const int done = app.gm_exec_total - app.gm_exec_remaining;
@@ -188,7 +203,9 @@ void tick_gm(App& app, float dt) {
     return;
   }
   app.gm_timer_accum += dt;
-  if (app.gm_timer_accum < 2.0f) return;
+  if (app.gm_timer_accum < 2.0f) {
+    return;
+  }
   app.gm_timer_accum = 0.0f;
   gm_refresh_ready(app);
 }
@@ -225,6 +242,10 @@ void on_gm_toggle(App& app) {
 }
 
 void on_gm_restore(App& app) {
+  if (app.gm_exec_pending) {
+    append_gm_log(app, "已停止剩余连发命令。");
+    clear_gm_burst(app);
+  }
   try {
     ProcessMemory tmp_mem;
     ProcessMemory* mem = nullptr;
@@ -246,7 +267,9 @@ void on_gm_restore(App& app) {
 
 // 执行次数:未勾选=1;勾选则校验 1~20(对齐 python _parse_count)。非法返回 -1(已弹窗)。
 int gm_parse_count(App& app) {
-  if (!app.ck_count) return 1;
+  if (!app.ck_count) {
+    return 1;
+  }
   std::string txt = trim(app.gm_count_buf);
   char* end = nullptr;
   long n = std::strtol(txt.c_str(), &end, 10);
@@ -264,7 +287,9 @@ int gm_parse_count(App& app) {
 }
 
 void on_gm_exec(App& app) {
-  if (app.gm_exec_pending) return;
+  if (app.gm_exec_pending) {
+    return;
+  }
   std::string cmd = trim(app.gm_cmd_buf);
   if (cmd.empty()) {
     msg_box("命令为空", "请输入要执行的 GM 命令。", MB_ICONWARNING);
@@ -272,7 +297,9 @@ void on_gm_exec(App& app) {
     return;
   }
   int count = gm_parse_count(app);
-  if (count < 0) return;  // 已弹窗
+  if (count < 0) {
+    return;  // 已弹窗
+  }
   try {
     ProcessMemory tmp_mem;
     ProcessMemory* mem = nullptr;
@@ -281,12 +308,14 @@ void on_gm_exec(App& app) {
     const gm_cmd::GmVersion* ver = nullptr;
     resolve_gm_ctx(app, tmp_mem, mem, pid, rpg, exe, ver);
     gm_cmd::Ctx ctx{*mem, pid, rpg, exe, ver};
+    const auto target = gm_cmd::capture_command_target(ctx);
     append_gm_log(app, gm_cmd::send(ctx, cmd));
     if (count <= 1) {
       gm_exec_finish(app, cmd, 1);
       return;
     }
     app.gm_exec_pending = true;
+    app.gm_exec_target = target;
     app.gm_exec_cmd = cmd;
     app.gm_exec_remaining = count - 1;
     app.gm_exec_total = count;

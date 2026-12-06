@@ -2,16 +2,22 @@
 // (#18 自 src/main.cpp 机械拆分, 代码逐字节搬移, 逻辑未改动。)。
 
 #include <windows.h>
+
 #include <commdlg.h>
+#include <shobjidl.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
+#include <cwchar>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
+
 #include "UI/App.h"
+#include <wrl/client.h>
 
 namespace poq {
 
@@ -58,190 +64,6 @@ std::wstring app_dir_w() {
   size_t pos = p.find_last_of(L"\\/");
   return pos == std::wstring::npos ? L"." : p.substr(0, pos);
 }
-// 打开时创建的备份登记: 退出时判定"这个文件打开后有没有被改过", 没改过就删掉它的备份,
-// 避免反复打开堆一堆没用的 .bak; 改过的备份保留(那种是有用的)。
-// 判定分两级(为了快):
-//   1) 先比"大小 + 修改时间"(打开备份时记下的) —— 没变就说明没动过, 直接删, 不读文件
-//      (NTFS 的修改时间是 100ns 精度, 同尺寸改写也必然改动它)
-//   2) 变了才把两边算 MD5 做最终判定(改过但内容恰好一样的情况, 比如游戏重存了同内容)
-// ---------------------------------------------------------------------------
-// 定义在 UI/App.h 里, 登记表本体在这里。
-std::vector<OpenBackup> g_open_backups;
-
-static bool stat_file(const std::wstring& path, uint64_t& size, uint64_t& mtime) {
-  WIN32_FILE_ATTRIBUTE_DATA fad{};
-  if (!::GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
-  size = ((uint64_t)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
-  mtime = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
-  return true;
-}
-
-void track_backup(const std::wstring& src, const std::wstring& bak) {
-  OpenBackup rec;
-  rec.src = src;
-  rec.bak = bak;
-  stat_file(src, rec.size, rec.mtime);  // 此刻原文件还没被改
-  g_open_backups.push_back(std::move(rec));
-}
-// ---- MD5(RFC 1321)精简实现(只用于上面的比对, 不依赖外部程序) ----
-namespace {
-struct Md5Ctx {
-  uint32_t a = 0x67452301u, b = 0xefcdab89u, c = 0x98badcfeu, d = 0x10325476u;
-  uint64_t len = 0;  // 已输入字节数
-  unsigned char buf[64]{};
-  size_t n = 0;  // buf 内已缓冲字节数
-};
-const uint32_t kMd5K[64] = {
-    0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu, 0xf57c0fafu, 0x4787c62au, 0xa8304613u,
-    0xfd469501u, 0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu, 0x6b901122u, 0xfd987193u,
-    0xa679438eu, 0x49b40821u, 0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau, 0xd62f105du,
-    0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u, 0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
-    0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au, 0xfffa3942u, 0x8771f681u, 0x6d9d6122u,
-    0xfde5380cu, 0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u, 0x289b7ec6u, 0xeaa127fau,
-    0xd4ef3085u, 0x04881d05u, 0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u, 0xf4292244u,
-    0x432aff97u, 0xab9423a7u, 0xfc93a039u, 0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
-    0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u, 0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu,
-    0xeb86d391u};
-const int kMd5S[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-                       5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20,
-                       4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-                       6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
-inline uint32_t md5_rotl(uint32_t x, int c) {
-  return (x << c) | (x >> (32 - c));
-}
-
-void md5_block(Md5Ctx& ctx, const unsigned char* p) {
-  uint32_t m[16];
-  std::memcpy(m, p, 64);  // x86 小端: 直接按 dword 解释, 省掉 64 次移位拼接
-  uint32_t a = ctx.a, b = ctx.b, c = ctx.c, d = ctx.d;
-  for (int i = 0; i < 64; ++i) {
-    uint32_t f;
-    int g;
-    if (i < 16) {
-      f = (b & c) | (~b & d);
-      g = i;
-    } else if (i < 32) {
-      f = (d & b) | (~d & c);
-      g = (5 * i + 1) & 15;
-    } else if (i < 48) {
-      f = b ^ c ^ d;
-      g = (3 * i + 5) & 15;
-    } else {
-      f = c ^ (b | ~d);
-      g = (7 * i) & 15;
-    }
-    f += a + kMd5K[i] + m[g];
-    a = d;
-    d = c;
-    c = b;
-    b += md5_rotl(f, kMd5S[i]);
-  }
-  ctx.a += a;
-  ctx.b += b;
-  ctx.c += c;
-  ctx.d += d;
-}
-
-void md5_update(Md5Ctx& ctx, const void* data, size_t n) {
-  const unsigned char* p = (const unsigned char*)data;
-  ctx.len += n;
-  // 缓冲区空时直接从输入按 64B 整块处理, 不走 memcpy(否则大文件要逐块小拷贝, 很慢)
-  if (ctx.n == 0) {
-    while (n >= 64) {
-      md5_block(ctx, p);
-      p += 64;
-      n -= 64;
-    }
-  }
-  while (n > 0) {
-    size_t take = 64 - ctx.n;
-    if (take > n) take = n;
-    std::memcpy(ctx.buf + ctx.n, p, take);
-    ctx.n += take;
-    p += take;
-    n -= take;
-    if (ctx.n == 64) {
-      md5_block(ctx, ctx.buf);
-      ctx.n = 0;
-    }
-  }
-}
-
-void md5_final(Md5Ctx& ctx, unsigned char out[16]) {
-  uint64_t bits = ctx.len * 8;
-  unsigned char lb[8];
-  // padding: 0x80 之后补零到 (56 mod 64) —— 一次喂完(原来逐字节调 Update 最多 63 次)
-  size_t pad_len = (ctx.n < 56) ? (56 - ctx.n) : (120 - ctx.n);
-  unsigned char pad[128];
-  pad[0] = 0x80;
-  if (pad_len > 1) std::memset(pad + 1, 0, pad_len - 1);
-  md5_update(ctx, pad, pad_len);
-  for (int i = 0; i < 8; ++i) lb[i] = static_cast<unsigned char>((bits >> (8 * i)) & 0xFF);
-  md5_update(ctx, lb, 8);
-  uint32_t v[4] = {ctx.a, ctx.b, ctx.c, ctx.d};
-  for (int i = 0; i < 4; ++i)
-    for (int j = 0; j < 4; ++j)
-      out[4 * i + j] = static_cast<unsigned char>((v[i] >> (8 * j)) & 0xFF);
-}
-
-std::string md5_file_hex(const std::wstring& path) {
-  FILE* f = _wfopen(path.c_str(), L"rb");
-  if (!f) return "";
-  Md5Ctx ctx;
-  std::vector<unsigned char> buf(1u << 16);
-  size_t n;
-  while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) md5_update(ctx, buf.data(), n);
-  std::fclose(f);
-  unsigned char dig[16];
-  md5_final(ctx, dig);
-  static const char* kHex = "0123456789abcdef";
-  std::string s;
-  for (int i = 0; i < 16; ++i) {
-    s.push_back(kHex[dig[i] >> 4]);
-    s.push_back(kHex[dig[i] & 15]);
-  }
-  return s;
-}
-}  // namespace
-bool g_exit_asked = false;        // 本次关闭是否已经问过
-bool g_exit_ask_pending = false;  // 主循环需要弹出"退出前是否清理备份"的询问
-// 主循环里调用: 需要时弹出退出询问。
-// 是 = 按 MD5 校验清理没改过的备份并退出; 否 = 不清理直接退出; 取消 = 取消退出(留在程序里)。
-void poll_exit_ask() {
-  if (!g_exit_ask_pending) return;
-  g_exit_ask_pending = false;
-  std::string q = "本次打开生成了 " + std::to_string(g_open_backups.size()) +
-                  " 个备份文件。\n要用 MD5 校验清理掉其中\"没改动过\"的备份吗？\n"
-                  "（校验要把文件读一遍，可能卡顿几秒；改过的备份会保留）";
-  msg_box_ask_ex("退出前清理备份", q, "是", "否", "取消退出", [](int choice) {
-    if (choice == 2) {
-      g_exit_asked = false;  // 取消退出: 留在程序里, 下次关闭再问
-      return;
-    }
-    if (choice == 0) cleanup_unchanged_backups();  // 是: 校验并清理
-    ::PostQuitMessage(0);                          // 否: 不清理, 直接退出
-  });
-}
-
-// 退出时调用: 备份与原文件一致(即打开后没改过)的全部删除, 返回删除个数。
-int cleanup_unchanged_backups() {
-  int removed = 0;
-  for (const auto& rec : g_open_backups) {
-    if (rec.src.empty() || rec.bak.empty()) continue;
-    if (::GetFileAttributesW(rec.bak.c_str()) == INVALID_FILE_ATTRIBUTES) continue;  // 备份已不在
-    uint64_t cur_size = 0, cur_mtime = 0;
-    if (!stat_file(rec.src, cur_size, cur_mtime)) continue;  // 原文件没了: 留着备份
-    if (cur_size == rec.size && cur_mtime == rec.mtime) {    // 快路径: 没动过, 不读文件
-      if (::DeleteFileW(rec.bak.c_str())) ++removed;
-      continue;
-    }
-    // 动过了: 再算 MD5(可能只是被重存了同样的内容)
-    std::string hs = md5_file_hex(rec.src), hb = md5_file_hex(rec.bak);
-    if (!hs.empty() && hs == hb && ::DeleteFileW(rec.bak.c_str())) ++removed;
-  }
-  g_open_backups.clear();
-  return removed;
-}
 
 std::vector<MessageBoxMsg> g_msgbox_queue;
 
@@ -284,17 +106,122 @@ void ask_include_ident(App& app, const char* title, const std::string& body, con
   });
 }
 
+namespace {
+
+class DialogComScope {
+public:
+  DialogComScope()
+      : result_(::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)) {}
+  ~DialogComScope() {
+    if (SUCCEEDED(result_)) {
+      ::CoUninitialize();
+    }
+  }
+  HRESULT result() const { return result_; }
+
+private:
+  HRESULT result_;
+};
+
+bool check_dialog_result(HRESULT result, const char* action, const std::wstring& directory) {
+  if (SUCCEEDED(result)) {
+    return true;
+  }
+  char error_code[16]{};
+  std::snprintf(error_code, sizeof(error_code), "0x%08lX", static_cast<unsigned long>(result));
+  msg_box("打开窗口失败",
+          std::string(action) + "\n目录：" + wide_to_utf8(directory) + "\n系统错误：" + error_code,
+          MB_ICONERROR);
+  return false;
+}
+
+std::wstring pick_path_dialog(const std::wstring& directory, const wchar_t* filter,
+                              bool pick_folder) {
+  auto folder_path = std::filesystem::path(directory);
+  folder_path.make_preferred();
+  const std::wstring native_directory = folder_path.wstring();
+  const DialogComScope com;
+  if (!check_dialog_result(com.result(), "无法准备文件选择窗口。", native_directory)) {
+    return L"";
+  }
+  Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+  if (!check_dialog_result(
+          ::CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER,
+                             IID_PPV_ARGS(dialog.GetAddressOf())),
+          "无法创建文件选择窗口。", native_directory)) {
+    return L"";
+  }
+  FILEOPENDIALOGOPTIONS options = 0;
+  if (!check_dialog_result(dialog->GetOptions(&options), "无法读取窗口选项。", native_directory)) {
+    return L"";
+  }
+  options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT;
+  options |= pick_folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST;
+  if (!check_dialog_result(dialog->SetOptions(options), "无法设置窗口选项。", native_directory)) {
+    return L"";
+  }
+
+  std::vector<COMDLG_FILTERSPEC> filters;
+  if (!pick_folder && filter != nullptr) {
+    const wchar_t* current = filter;
+    while (*current != L'\0') {
+      const wchar_t* label = current;
+      current += std::wcslen(current) + 1;
+      if (*current == L'\0') {
+        break;
+      }
+      filters.push_back({label, current});
+      current += std::wcslen(current) + 1;
+    }
+    if (!filters.empty() &&
+        !check_dialog_result(
+            dialog->SetFileTypes(static_cast<UINT>(filters.size()), filters.data()),
+            "无法设置文件类型筛选。", native_directory)) {
+      return L"";
+    }
+  }
+
+  Microsoft::WRL::ComPtr<IShellItem> folder;
+  if (!check_dialog_result(::SHCreateItemFromParsingName(native_directory.c_str(), nullptr,
+                                                         IID_PPV_ARGS(folder.GetAddressOf())),
+                           "无法打开指定目录。", native_directory)) {
+    return L"";
+  }
+  // SetFolder overrides the shell's remembered MRU; SetDefaultFolder would not.
+  if (!check_dialog_result(dialog->SetFolder(folder.Get()), "无法定位文件目录。",
+                           native_directory)) {
+    return L"";
+  }
+  const HRESULT show_result = dialog->Show(::GetActiveWindow());
+  if (show_result == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+    return L"";
+  }
+  if (!check_dialog_result(show_result, "无法显示文件选择窗口。", native_directory)) {
+    return L"";
+  }
+  Microsoft::WRL::ComPtr<IShellItem> selection;
+  if (!check_dialog_result(dialog->GetResult(selection.GetAddressOf()), "无法取得所选文件。",
+                           native_directory)) {
+    return L"";
+  }
+  PWSTR path = nullptr;
+  if (!check_dialog_result(selection->GetDisplayName(SIGDN_FILESYSPATH, &path),
+                           "无法读取所选文件路径。", native_directory)) {
+    return L"";
+  }
+  const std::wstring result(path);
+  ::CoTaskMemFree(path);
+  return result;
+}
+
+}  // namespace
+
 std::string open_file_dialog(const std::wstring& dir, const wchar_t* filter) {
-  wchar_t buf[1024]{};
-  OPENFILENAMEW ofn{};
-  ofn.lStructSize = sizeof(ofn);
-  ofn.lpstrFilter = filter;
-  ofn.lpstrFile = buf;
-  ofn.nMaxFile = 1024;
-  ofn.lpstrInitialDir = dir.c_str();
-  ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-  if (::GetOpenFileNameW(&ofn)) return wide_to_utf8(buf);
-  return "";
+  return wide_to_utf8(pick_path_dialog(dir, filter, false));
+}
+
+std::wstring open_folder_dialog(const std::wstring& dir) {
+  return pick_path_dialog(dir, nullptr, true);
 }
 
 std::string save_file_dialog(const std::wstring& dir, const wchar_t* filter) {

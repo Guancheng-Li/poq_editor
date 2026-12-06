@@ -1,0 +1,504 @@
+@echo off
+rem ============================================================
+rem  PoqEditor (imgui single-file) build script
+rem    VS 18 2026 + MSVC /MT static runtime
+rem    Output 1: build\Release\PoqEditor.exe   (single exe, no DLL deps)
+rem    Output 2 (pack only): build\Release\PoqEditor\ + PoqEditor.7z
+rem
+rem  Usage:
+rem    build.bat                  fast Release build, without /GL or /LTCG (no 7z)
+rem    build.bat release          optimized Release build with /GL and /LTCG (no 7z)
+rem    build.bat pack             optimized Release build + package PoqEditor.7z
+rem    build.bat tools            build offline tools (UseCheck + JsonRt + AffixRt + GamSaveRt)
+rem    build.bat use_rt [save]    build UseCheck and run .use regressions only
+rem    build.bat gam_rt [gam]     build GamSaveRt and run GAM save-path regressions
+rem    build.bat all_rt [save]    run use_rt then gam_rt (needs both samples)
+rem    build.bat affix_rt         build AffixRt + run corpus vs baseline
+rem    build.bat affix_rt build   build AffixRt.exe only (no corpus run)
+rem    build.bat json_rt          build + run JsonRt offline tests
+rem    build.bat memory_rt        build Win32 MemoryRt and test item capture/memory in isolation
+rem    build.bat character_rt     build and run character target/field guard regressions
+rem    build.bat editor_rt [save] run editor snapshot/selection regressions on a temporary copy
+rem    build.bat gm_rt            build and run synthetic GM capture regressions
+rem    build.bat summon_rt        build Win32 SummonRt and test summon patch sessions
+rem    build.bat check_api        validate _api_groups.txt vs Api*.h
+rem    build.bat format           clang-format -i on src/ (Google-based)
+rem    build.bat tidy             clang-tidy on src (needs build tree)
+rem
+rem  use_rt never modifies the source save: UseCheck works on a %TEMP% copy.
+rem  Corpus path: copy affix_rt.local.example.bat -> affix_rt.local.bat
+rem ============================================================
+rem Delayed expansion: values may contain parentheses and spaces, which would
+rem otherwise close an if(...) block early.
+setlocal EnableDelayedExpansion
+set ROOT=%~dp0
+set BUILD=%ROOT%build
+set RELEASE=%BUILD%\Release
+set TOOLS=%BUILD%\tools\Release
+set USECHECK=%TOOLS%\UseCheck.exe
+set GAMSAVERT=%TOOLS%\GamSaveRt.exe
+set AFFIXRT=%TOOLS%\AffixRt.exe
+set AFFIX_BASELINE=%ROOT%..\data\py\affix_rt_baseline.txt
+
+rem Configure local tool and sample locations before copying this example.
+rem Prefer environment variables; replace PATH_TO_* defaults when creating the
+rem private build.bat. This example must not contain machine-specific paths.
+if not defined CMAKE_EXE set "CMAKE_EXE=PATH_TO_CMAKE\bin\cmake.exe"
+if not defined VS_GENERATOR set "VS_GENERATOR=Visual Studio 18 2026"
+if not defined IMGUI_DIR set "IMGUI_DIR=PATH_TO_IMGUI"
+if not defined SZIP set "SZIP=PATH_TO_7ZIP\7z.exe"
+if not defined CLANG_FMT set "CLANG_FMT=PATH_TO_VISUAL_STUDIO\VC\Tools\Llvm\x64\bin\clang-format.exe"
+if not defined CLANG_TIDY set "CLANG_TIDY=PATH_TO_VISUAL_STUDIO\VC\Tools\Llvm\x64\bin\clang-tidy.exe"
+if not defined GAM_SAVE_RT_SAMPLE set "GAM_SAVE_RT_SAMPLE=PATH_TO_STEAM_LIBRARY\steamapps\common\POQ\System\game\player_01_1.gam"
+
+rem ---------- mode dispatch ----------
+set PACK=0
+set ENABLE_LTCG=OFF
+set AFFIX_MODE=
+if /i "%~1"=="release" set ENABLE_LTCG=ON
+if /i "%~1"=="pack" (
+    set PACK=1
+    set ENABLE_LTCG=ON
+)
+if /i "%~1"=="format" goto :format_entry
+if /i "%~1"=="tidy" goto :tidy_entry
+if /i "%~1"=="check_api" goto :check_api_entry
+if /i "%~1"=="json_rt" goto :json_rt_entry
+if /i "%~1"=="memory_rt" goto :memory_rt_entry
+if /i "%~1"=="character_rt" goto :character_rt_entry
+if /i "%~1"=="editor_rt" goto :editor_rt_entry
+if /i "%~1"=="gm_rt" goto :gm_rt_entry
+if /i "%~1"=="summon_rt" goto :summon_rt_entry
+if /i "%~1"=="tools" goto :tools_entry
+if /i "%~1"=="use_rt" goto :use_rt_entry
+if /i "%~1"=="gam_rt" goto :gam_rt_entry
+if /i "%~1"=="all_rt" goto :all_rt_entry
+if /i "%~1"=="affix_rt" (
+    set AFFIX_MODE=run
+    if /i "%~2"=="build" set AFFIX_MODE=build
+)
+if not "%AFFIX_MODE%"=="" goto :affix_rt_entry
+
+call :require_cmake
+if errorlevel 1 goto :err
+if "%PACK%"=="1" (
+    if not exist "%SZIP%" (
+        echo [ERR] 7z.exe not found: %SZIP%
+        goto :err
+    )
+)
+goto :build_main
+
+rem ---------- actual editor handlers and headless tables; no game process ----------
+:editor_rt_entry
+set "EDITOR_SAMPLE=%~2"
+if "%EDITOR_SAMPLE%"=="" set "EDITOR_SAMPLE=%USE_RT_FILE%"
+if "%EDITOR_SAMPLE%"=="" set "EDITOR_SAMPLE=PATH_TO_STEAM_LIBRARY\steamapps\common\POQ\System\user\player_01.use"
+if not exist "!EDITOR_SAMPLE!" (
+    echo [ERR] editor regression sample not found: !EDITOR_SAMPLE!
+    goto :err
+)
+call :require_cmake
+if errorlevel 1 goto :err
+"%CMAKE_EXE%" -S "%ROOT%." -B "%BUILD%" -G "%VS_GENERATOR%" -A x64 -DIMGUI_DIR="%IMGUI_DIR%"
+if errorlevel 1 goto :err
+"%CMAKE_EXE%" --build "%BUILD%" --config Release --target EditorRt -j 8
+if errorlevel 1 goto :err
+"%TOOLS%\EditorRt.exe" "!EDITOR_SAMPLE!"
+if errorlevel 1 goto :err
+exit /b 0
+
+rem ---------- x86 item memory regression in a disposable test process ----------
+:memory_rt_entry
+call :require_cmake
+if errorlevel 1 goto :err
+set "MEMORY_BUILD=%BUILD%\memory-rt32"
+"%CMAKE_EXE%" -S "%ROOT%." -B "%MEMORY_BUILD%" -G "%VS_GENERATOR%" -A Win32 -DIMGUI_DIR="%IMGUI_DIR%"
+if errorlevel 1 goto :err
+"%CMAKE_EXE%" --build "%MEMORY_BUILD%" --config Release --target MemoryRt -j 8
+if errorlevel 1 goto :err
+"%MEMORY_BUILD%\tools\Release\MemoryRt.exe"
+if errorlevel 1 goto :err
+exit /b 0
+
+rem ---------- character target/field guard regression ----------
+:character_rt_entry
+call :require_cmake
+if errorlevel 1 goto :err
+"%CMAKE_EXE%" -S "%ROOT%." -B "%BUILD%" -G "%VS_GENERATOR%" -A x64 -DIMGUI_DIR="%IMGUI_DIR%"
+if errorlevel 1 goto :err
+"%CMAKE_EXE%" --build "%BUILD%" --config Release --target CharacterRt -j 8
+if errorlevel 1 goto :err
+"%BUILD%\tools\Release\CharacterRt.exe"
+if errorlevel 1 goto :err
+exit /b 0
+
+rem ---------- synthetic GM output capture regression (no game process) ----------
+:gm_rt_entry
+call :require_cmake
+if errorlevel 1 goto :err
+"%CMAKE_EXE%" -S "%ROOT%." -B "%BUILD%" -G "%VS_GENERATOR%" -A x64 -DIMGUI_DIR="%IMGUI_DIR%"
+if errorlevel 1 goto :err
+"%CMAKE_EXE%" --build "%BUILD%" --config Release --target GmCmdRt -j 8
+if errorlevel 1 goto :err
+"%BUILD%\tools\Release\GmCmdRt.exe"
+if errorlevel 1 goto :err
+exit /b 0
+
+rem ---------- Win32 summon patch/session regression ----------
+:summon_rt_entry
+call :require_cmake
+if errorlevel 1 goto :err
+set "SUMMON_BUILD=%BUILD%\memory-rt32"
+"%CMAKE_EXE%" -S "%ROOT%." -B "%SUMMON_BUILD%" -G "%VS_GENERATOR%" -A Win32 -DIMGUI_DIR="%IMGUI_DIR%"
+if errorlevel 1 goto :err
+"%CMAKE_EXE%" --build "%SUMMON_BUILD%" --config Release --target SummonRt -j 8
+if errorlevel 1 goto :err
+"%SUMMON_BUILD%\tools\Release\SummonRt.exe"
+if errorlevel 1 goto :err
+exit /b 0
+
+rem ---------- clang-format (Google-based; SortIncludes + Win32 include fix) ----------
+:format_entry
+
+if not exist "%CLANG_FMT%" (
+    echo [ERR] clang-format not found: %CLANG_FMT%
+    echo       Install VS "C++ Clang tools" or set CLANG_FMT in environment.
+    goto :err
+)
+echo [format] applying %ROOT%.clang-format to src/ ...
+powershell -NoProfile -Command "Get-ChildItem -Path '%ROOT%src' -Recurse -Include *.cpp,*.h | ForEach-Object { & '%CLANG_FMT%' -i $_.FullName }"
+if errorlevel 1 goto :err
+echo [format] fix_win_includes.py ...
+python "%ROOT%tools\fix_win_includes.py"
+if errorlevel 1 goto :err
+echo.
+echo ============================================================
+echo  format done (sorted includes; windows.h guarded).
+echo ============================================================
+exit /b 0
+
+rem ---------- clang-tidy (optional; run after cmake configure) ----------
+:tidy_entry
+
+if not exist "%CLANG_TIDY%" (
+    echo [ERR] clang-tidy not found: %CLANG_TIDY%
+    goto :err
+)
+if not exist "%BUILD%" (
+    echo [tidy] configuring cmake first ...
+    "%CMAKE_EXE%" -S "%ROOT%." -B "%BUILD%" -G "%VS_GENERATOR%" -A x64 -DIMGUI_DIR="%IMGUI_DIR%"
+    if errorlevel 1 goto :err
+)
+echo [tidy] poqeditor_imgui/src (HeaderFilter in .clang-tidy) ...
+powershell -NoProfile -Command "Get-ChildItem -Path '%ROOT%src' -Recurse -Include *.cpp | ForEach-Object { & '%CLANG_TIDY%' $_.FullName -p '%BUILD%' --quiet 2>&1 }"
+if errorlevel 1 goto :err
+echo [tidy] done (warnings only; not /WX).
+exit /b 0
+
+rem ---------- Api index vs headers ----------
+:check_api_entry
+python "%ROOT%tools\validate_api_groups.py"
+if errorlevel 1 goto :err
+exit /b 0
+
+rem ---------- Json parse/write smoke ----------
+:json_rt_entry
+call :require_cmake
+if errorlevel 1 goto :err
+"%CMAKE_EXE%" -S "%ROOT%." -B "%BUILD%" -G "%VS_GENERATOR%" -A x64 -DIMGUI_DIR="%IMGUI_DIR%"
+if errorlevel 1 goto :err
+"%CMAKE_EXE%" --build "%BUILD%" --config Release --target JsonRt -j 8
+if errorlevel 1 goto :err
+set "JSONRT=%TOOLS%\JsonRt.exe"
+if not exist "%JSONRT%" set "JSONRT=%BUILD%\tools\JsonRt.exe"
+"%JSONRT%"
+if errorlevel 1 goto :err
+echo [json_rt] OK
+exit /b 0
+
+rem ---------- offline tools (UseCheck / JsonRt / AffixRt / GamSaveRt; not shipped) ----------
+:tools_entry
+call :require_cmake
+if errorlevel 1 goto :err
+echo [tools] configuring ...
+"%CMAKE_EXE%" -S "%ROOT%." -B "%BUILD%" -G "%VS_GENERATOR%" -A x64 -DIMGUI_DIR="%IMGUI_DIR%"
+if errorlevel 1 goto :err
+echo [tools] building UseCheck + JsonRt + AffixRt + GamSaveRt (Release) ...
+"%CMAKE_EXE%" --build "%BUILD%" --config Release --target UseCheck JsonRt AffixRt GamSaveRt -j 8
+if errorlevel 1 goto :err
+if not exist "%USECHECK%" (
+    echo [ERR] missing %USECHECK%
+    goto :err
+)
+if not exist "%GAMSAVERT%" (
+    echo [ERR] missing %GAMSAVERT%
+    goto :err
+)
+echo.
+echo ============================================================
+echo  tools built:
+echo    %USECHECK%
+echo    %TOOLS%\JsonRt.exe
+echo    %AFFIXRT%
+echo    %GAMSAVERT%
+echo ============================================================
+exit /b 0
+
+rem ---------- .use regressions (UseCheck on a %TEMP% copy of the save) ----------
+:use_rt_entry
+set "USE_FILE=%~2"
+if "%USE_FILE%"=="" set "USE_FILE=%USE_RT_FILE%"
+if "%USE_FILE%"=="" set "USE_FILE=PATH_TO_STEAM_LIBRARY\steamapps\common\POQ\System\user\player_01.use"
+if not exist "%USE_FILE%" (
+    echo [ERR] use save not found: !USE_FILE!
+    echo       usage: build.bat use_rt "path\to\player_XX.use"
+    echo       or set USE_RT_FILE to a default save
+    goto :err
+)
+rem Always run the incremental build first (T2): an existing UseCheck.exe would
+rem otherwise test stale code after edits to UseFile/UseItem/the tool itself.
+call :build_usecheck
+if errorlevel 1 goto :err
+echo [use_rt] parse: !USE_FILE!
+"%USECHECK%" "%USE_FILE%"
+if errorlevel 1 goto :err
+echo [use_rt] structure-test ...
+"%USECHECK%" "%USE_FILE%" --structure-test
+if errorlevel 1 goto :err
+echo [use_rt] write-test ...
+"%USECHECK%" "%USE_FILE%" --write-test
+if errorlevel 1 goto :err
+echo [use_rt] item-test ...
+"%USECHECK%" "%USE_FILE%" --item-test
+if errorlevel 1 goto :err
+echo [use_rt] backup-test ...
+"%USECHECK%" "%USE_FILE%" --backup-test
+if errorlevel 1 goto :err
+echo.
+echo ============================================================
+echo  use_rt regression OK (source save untouched).
+echo ============================================================
+exit /b 0
+
+rem ---------- GAM save-path regressions (separate entry, R2-C05) ----------
+rem Previously appended to use_rt, which forced every USE-only caller to have a
+rem local GAM corpus. Keep them independent; all_rt runs both on purpose.
+:gam_rt_entry
+set "GAM_FILE=%~2"
+if "%GAM_FILE%"=="" set "GAM_FILE=%GAM_SAVE_RT_SAMPLE%"
+if "%GAM_FILE%"=="" (
+    echo [ERR] no GAM sample: pass "path\to\player_XX.gam" or set GAM_SAVE_RT_SAMPLE
+    goto :err
+)
+if not exist "!GAM_FILE!" (
+    echo [ERR] gam sample not found: !GAM_FILE!
+    echo       usage: build.bat gam_rt "path\to\player_XX.gam"
+    echo       or set GAM_SAVE_RT_SAMPLE to a default sample
+    goto :err
+)
+call :build_gamsavert
+if errorlevel 1 goto :err
+if not exist "%TEMP%\poq_gam_rt" mkdir "%TEMP%\poq_gam_rt" >nul 2>&1
+echo [gam_rt] save-path cases: !GAM_FILE!
+"%GAMSAVERT%" "!GAM_FILE!" "%TEMP%\poq_gam_rt"
+set "GAMRT_RC=!ERRORLEVEL!"
+if "!GAMRT_RC!"=="2" (
+    echo [gam_rt] INCOMPLETE: some cases skipped, treated as failure
+    goto :err
+)
+if not "!GAMRT_RC!"=="0" goto :err
+echo.
+echo ============================================================
+echo  gam_rt regression OK (source sample untouched).
+echo ============================================================
+exit /b 0
+
+rem ---------- combined: use_rt then gam_rt (caller explicitly wants both) ----------
+:all_rt_entry
+echo [all_rt] running use_rt ...
+call "%~f0" use_rt %2
+if errorlevel 1 goto :err
+echo [all_rt] running gam_rt ...
+call "%~f0" gam_rt
+if errorlevel 1 goto :err
+echo.
+echo ============================================================
+echo  all_rt OK (USE + GAM save-path regressions).
+echo ============================================================
+exit /b 0
+
+:build_gamsavert
+call :require_cmake
+if errorlevel 1 goto :err
+echo [gam_save_rt] building GamSaveRt (Release) ...
+"%CMAKE_EXE%" --build "%BUILD%" --config Release --target GamSaveRt -j 8
+if errorlevel 1 exit /b 1
+if not exist "%GAMSAVERT%" (
+    echo [ERR] missing %GAMSAVERT%
+    exit /b 1
+)
+exit /b 0
+
+:build_usecheck
+call :require_cmake
+if errorlevel 1 goto :err
+echo [use_rt] configuring ...
+"%CMAKE_EXE%" -S "%ROOT%." -B "%BUILD%" -G "%VS_GENERATOR%" -A x64 -DIMGUI_DIR="%IMGUI_DIR%"
+if errorlevel 1 exit /b 1
+echo [use_rt] building UseCheck (Release) ...
+"%CMAKE_EXE%" --build "%BUILD%" --config Release --target UseCheck -j 8
+if errorlevel 1 exit /b 1
+if not exist "%USECHECK%" (
+    echo [ERR] missing %USECHECK%
+    exit /b 1
+)
+exit /b 0
+
+rem ---------- AffixRt (offline GAM affix regression; not shipped) ----------
+:affix_rt_entry
+call :require_cmake
+if errorlevel 1 goto :err
+echo [affix_rt] configuring ...
+"%CMAKE_EXE%" -S "%ROOT%." -B "%BUILD%" -G "%VS_GENERATOR%" -A x64 -DIMGUI_DIR="%IMGUI_DIR%"
+if errorlevel 1 goto :err
+echo [affix_rt] building AffixRt (Release) ...
+"%CMAKE_EXE%" --build "%BUILD%" --config Release --target AffixRt -j 8
+if errorlevel 1 goto :err
+if not exist "%AFFIXRT%" (
+    echo [ERR] missing %AFFIXRT%
+    goto :err
+)
+if /i "%AFFIX_MODE%"=="build" goto :affix_rt_done_build
+set "AFFIX_RT_CORPUS="
+set "AFFIX_RT_EXTRA="
+if exist "%ROOT%affix_rt.local.bat" (
+    call "%ROOT%affix_rt.local.bat"
+) else (
+    echo [ERR] missing %ROOT%affix_rt.local.bat
+    echo       copy affix_rt.local.example.bat and set AFFIX_RT_CORPUS=
+    goto :err
+)
+if "%AFFIX_RT_CORPUS%"=="" (
+    echo [ERR] AFFIX_RT_CORPUS is empty in affix_rt.local.bat
+    goto :err
+)
+if not exist "%AFFIX_BASELINE%" (
+    echo [ERR] baseline missing: %AFFIX_BASELINE%
+    goto :err
+)
+if not exist "%AFFIX_RT_CORPUS%" (
+    echo [ERR] corpus path not found: %AFFIX_RT_CORPUS%
+    goto :err
+)
+echo [affix_rt] running vs baseline ...
+"%AFFIXRT%" --check-baseline "%AFFIX_BASELINE%" "%AFFIX_RT_CORPUS%" %AFFIX_RT_EXTRA%
+if errorlevel 1 goto :err
+goto :affix_rt_done_run
+
+:affix_rt_done_build
+echo.
+echo ============================================================
+echo  affix_rt build done.
+echo    tool: %AFFIXRT%
+echo    run:  build.bat affix_rt  (needs affix_rt.local.bat)
+echo ============================================================
+exit /b 0
+
+:affix_rt_done_run
+echo.
+echo ============================================================
+echo  affix_rt regression OK.
+echo    tool:     %AFFIXRT%
+echo    baseline: %AFFIX_BASELINE%
+echo ============================================================
+exit /b 0
+
+:build_main
+
+rem The running editor locks the Release exe. Stop it before CMake updates that file.
+rem Match the editor image only; the running poq game must remain untouched.
+tasklist /fi "imagename eq PoqEditor.exe" 2>nul | find /i "PoqEditor.exe" >nul
+if not errorlevel 1 (
+    echo [build] stopping PoqEditor.exe before updating the executable ...
+    taskkill /f /im PoqEditor.exe
+    if errorlevel 1 (
+        echo [ERR] could not stop PoqEditor.exe; close it and retry.
+        goto :err
+    )
+    tasklist /fi "imagename eq PoqEditor.exe" 2>nul | find /i "PoqEditor.exe" >nul
+    if not errorlevel 1 (
+        echo [ERR] PoqEditor.exe is still running; close it and retry.
+        goto :err
+    )
+)
+
+rem Preserve outputs so unchanged builds can skip compilation and linking.
+echo [1/2] configuring with %VS_GENERATOR% (x64) ...
+echo [build] whole-program optimization: %ENABLE_LTCG%
+"%CMAKE_EXE%" -S "%ROOT%." -B "%BUILD%" -G "%VS_GENERATOR%" -A x64 -DIMGUI_DIR="%IMGUI_DIR%" -DPOQ_ENABLE_LTCG=%ENABLE_LTCG%
+if errorlevel 1 goto :err
+
+echo [2/2] building Release ...
+"%CMAKE_EXE%" --build "%BUILD%" --config Release -j 8
+if errorlevel 1 goto :err
+
+if not exist "%RELEASE%\PoqEditor.exe" (
+    echo [ERR] output missing: %RELEASE%\PoqEditor.exe
+    goto :err
+)
+rem single-file release: Core is linked as OBJECT into the exe, no PoqCore.lib
+del /q "%RELEASE%\PoqCore.lib" 2>nul
+
+if "%PACK%"=="0" goto :done
+
+echo [pack] packaging Release\PoqEditor\ + PoqEditor.7z (max) ...
+set STAGE=%RELEASE%\PoqEditor
+rmdir /s /q "%STAGE%" 2>nul
+mkdir "%STAGE%" 2>nul
+copy /y "%RELEASE%\PoqEditor.exe" "%STAGE%\" >nul || goto :err
+copy /y "%ROOT%readme.txt" "%STAGE%\readme.txt" >nul || goto :err
+copy /y "%ROOT%readme.txt" "%BUILD%\readme.txt" >nul || goto :err
+
+rem write PoqEditor.exe.sig (MD5 checksum), one line
+set "MD5="
+for /f "skip=1 tokens=1" %%i in ('certutil -hashfile "%STAGE%\PoqEditor.exe" MD5') do if not defined MD5 set "MD5=%%i"
+> "%STAGE%\PoqEditor.exe.sig" echo %MD5%
+echo   [sig] PoqEditor.exe.sig = %MD5%
+copy /y "%ROOT%gm_cmd.txt" "%STAGE%\gm_cmd.txt" >nul || goto :err
+copy /y "%ROOT%gm_cmd.txt" "%BUILD%\gm_cmd.txt" >nul || goto :err
+del /q "%RELEASE%\PoqEditor.7z" 2>nul
+if exist "%RELEASE%\PoqEditor.7z" (
+    echo [ERR] old archive is in use: %RELEASE%\PoqEditor.7z
+    goto :err
+)
+pushd "%RELEASE%"
+"%SZIP%" a -t7z -mx=9 PoqEditor.7z PoqEditor || (popd & goto :err)
+popd
+
+:done
+echo.
+echo ============================================================
+echo  done.
+echo    exe:     %RELEASE%\PoqEditor.exe
+if "%PACK%"=="0" goto :shownopack
+echo    folder:  %STAGE%\  (exe + readme + optional gm_cmd)
+echo    release: %RELEASE%\PoqEditor.7z  (max-compressed, outermost=PoqEditor)
+echo    readme:  %BUILD%\readme.txt
+goto :showend
+:shownopack
+echo    (build only; run "build.bat pack" when you need the 7z)
+:showend
+echo ============================================================
+exit /b 0
+
+:require_cmake
+if exist "%CMAKE_EXE%" exit /b 0
+echo [ERR] CMake not found: %CMAKE_EXE%
+echo       Set CMAKE_EXE or replace PATH_TO_CMAKE in build.bat.
+exit /b 1
+
+:err
+echo.
+echo [FAIL] see errors above.
+exit /b 1

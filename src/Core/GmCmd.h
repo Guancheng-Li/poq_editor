@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+
 #include "Native/ProcessMemory.h"
 
 namespace poq {
@@ -46,6 +47,21 @@ struct Ctx {
   const GmVersion* ver = nullptr;
 };
 
+struct CommandTarget {
+  unsigned int process_id = 0;
+  uint64_t process_creation = 0;
+  uintptr_t module_base = 0;
+  std::string module;
+
+  bool matches(const CommandTarget& current) const {
+    return process_id != 0 && process_id == current.process_id &&
+           process_creation == current.process_creation && module_base == current.module_base &&
+           module == current.module;
+  }
+};
+
+CommandTarget capture_command_target(Ctx& ctx);
+
 /// GM 是否已激活:玩家+0x538 >= 5 且用户表 rights >= 8。静默,不抛异常。
 bool is_gm_ready(Ctx& ctx);
 
@@ -61,8 +77,19 @@ std::string disable(Ctx& ctx);
 /// 返回工具日志;命令为空 / 玩家未就绪 / 游戏进程退出抛 std::runtime_error。
 std::string send(Ctx& ctx, const std::string& text);
 
-/// 捕获屏幕输出文本(kind: "look" / "dir" / "objlist"),返回输出栏文本;
-/// 未捕获到返回空串(不抛)。命令被拒(ret!=1)也返回空串(对齐 python 返回 None)。
+enum class CaptureStatus { Complete, Partial, NoFreshOutput, Rejected, DispatchFailed, TimedOut };
+
+struct CaptureResult {
+  CaptureStatus status = CaptureStatus::NoFreshOutput;
+  std::string text;
+  std::string diagnostic;
+  bool dispatched = false;
+};
+
+/// Snapshot before dispatch and inspect once after completion. Partial text is diagnostic only.
+CaptureResult capture_detailed(Ctx& ctx, const char* kind);
+
+/// Returns complete fresh output; throws with an explicit diagnostic for every other status.
 std::string capture(Ctx& ctx, const char* kind);
 
 /// 手动维护 wizard.lst(当前用户权限 9)。返回结果提示文本。

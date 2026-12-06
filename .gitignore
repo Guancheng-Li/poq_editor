@@ -3,6 +3,10 @@
 /build-*/
 /out/
 /cmake-build-*/
+/tmp/
+/logs/
+/dumps/
+/coverage/
 /.vs/
 /.vscode/
 /CMakeFiles/
@@ -24,14 +28,24 @@
 *.7z
 *.msi
 *.log
+*.tmp
+*.dmp
+*.suo
+*.user
+*.VC.db
+*.VC.opendb
+*.orig
+*.rej
 imgui.ini
+Thumbs.db
+.DS_Store
 
 # Local-only configuration and test data
+/build.bat
 affix_rt.local.bat
 *.local
 /data/
 /docs/
-/build.bat
 /build_msbuild_only.bat
 /pack_only.bat
 /affix_rt.local.example.bat

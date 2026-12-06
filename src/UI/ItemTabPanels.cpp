@@ -1,16 +1,20 @@
-// 道具 Tab —— 基础字段网格 + 词条表格 UI (MainWindow 道具页调用)。
+// 道具 Tab —— 固定属性对照表 + 词条表格 UI (MainWindow 道具页调用)。
 
 #include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
+
 #include "imgui.h"
+
 #include "Core/GameModder.h"
 #include "Core/ItemData.h"
 #include "Core/ItemProperty.h"
+#include "UI/ApiChar.h"
 #include "UI/App.h"
 #include "UI/AppCfgState.h"
 #include "UI/AppItemState.h"
+#include "UI/UiAffixColor.h"
 
 namespace poq {
 
@@ -21,125 +25,200 @@ int index_of(const std::vector<uint32_t>& ids, uint32_t v) {
 }
 
 void render_basic_fields(App& app) {
-  auto type_val = app.current_type_value();
-  const float avail = ImGui::GetContentRegionAvail().x;
-  // 网格列数:正常宽度下武器名字/别名 2 列一行、其余 3 列一行;窗口窄时递减。
-  const int cols = avail >= 900.0f ? 3 : (avail >= 600.0f ? 2 : 1);
-  // 前 2 个字段(武器名字/别名)是否单独用 2 列各占半行(窗口太窄时并入后面表格)。
-  const size_t head_n = (cols >= 2 && app.cfg().basic_fields.size() >= 2) ? 2 : 0;
+  const auto type_value = app.current_type_value();
+  const auto& fields = app.cfg().basic_fields;
+  const auto find_field_index = [&](const char* label) {
+    const auto found = std::find_if(fields.begin(), fields.end(),
+                                    [label](const auto& field) { return field.label == label; });
+    return static_cast<size_t>(found - fields.begin());
+  };
+  const size_t durability_index = find_field_index("耐久度");
+  const size_t maximum_durability_index = find_field_index("耐久度上限");
+  const bool pair_durability =
+      durability_index < fields.size() && maximum_durability_index < fields.size();
 
-  // 渲染单个字段(labels 在上、输入框在下、hint 灰字在输入框下方,输入框填满列宽)。
-  auto render_field = [&](size_t i) {
-    const auto& f = app.cfg().basic_fields[i];
-    AppItemState::BasicWidget& w = app.item().basic[i];
-
-    // 条件/强制字段:渲染时即时计算(逻辑对齐 cpp UpdateConditionalFields)
-    bool forced = f.force_when && f.is_forced(type_val);
-    bool cond_inactive =
-        f.conditional && f.conditional->field == "类型" &&
-        !(type_val && std::find(f.conditional->values.begin(), f.conditional->values.end(),
-                                *type_val) != f.conditional->values.end());
-    bool disabled = f.readonly || forced || cond_inactive;
-
-    std::string label = f.label;
-    if (f.readonly) label += "（只读）";
-
-    ImGui::TableNextColumn();
-    ImGui::TextUnformatted(label.c_str());
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    ImGui::BeginDisabled(disabled);
-
-    if (f.type == "string_ptr") {
-      ImGui::InputText(("##b" + std::to_string(i)).c_str(), w.strbuf, sizeof(w.strbuf),
-                       ImGuiInputTextFlags_None);
-    } else if (w.is_enum) {
-      auto& options = app.item().basic_enum_options[i];
-      int display = w.enum_val;
-      if (forced) display = f.force_when->value;
-      int cur = options.index_of(display);
-      if (ImGui::Combo(("##b" + std::to_string(i)).c_str(), &cur, EnumComboOptions::label_at,
-                       &options, static_cast<int>(options.labels.size()))) {
-        if (cur >= 0) w.enum_val = options.values[static_cast<size_t>(cur)];
+  const auto current_value = [&](size_t field_index) -> std::string {
+    if (!app.item().has_current_snapshot) {
+      return "未读取";
+    }
+    const auto& field = fields[field_index];
+    if (field.type == "string_ptr") {
+      const auto current = app.item().current_basic.strs.find(field.label);
+      if (current == app.item().current_basic.strs.end()) {
+        return "读取失败";
+      }
+      return current->second.empty() ? "（空）" : current->second;
+    }
+    const auto current = app.item().current_basic.ints.find(field.label);
+    return current != app.item().current_basic.ints.end()
+               ? field_value_display(app, field.label.c_str(), current->second)
+               : "读取失败";
+  };
+  const auto render_target = [&](size_t field_index, float width) {
+    const auto& field = fields[field_index];
+    auto& widget = app.item().basic[field_index];
+    const bool forced = field.force_when && field.is_forced(type_value);
+    const bool conditional_inactive =
+        field.conditional && field.conditional->field == "类型" &&
+        !(type_value &&
+          std::find(field.conditional->values.begin(), field.conditional->values.end(),
+                    *type_value) != field.conditional->values.end());
+    ImGui::PushID(static_cast<int>(field_index));
+    ImGui::SetNextItemWidth(width);
+    ImGui::BeginDisabled(field.readonly || forced || conditional_inactive);
+    if (field.type == "string_ptr") {
+      ImGui::InputText("##new", widget.strbuf, sizeof(widget.strbuf));
+    } else if (widget.is_enum) {
+      auto& options = app.item().basic_enum_options[field_index];
+      const int displayed_value = forced ? field.force_when->value : widget.enum_val;
+      int selected_index = options.index_of(displayed_value);
+      if (ImGui::Combo("##new", &selected_index, EnumComboOptions::label_at, &options,
+                       static_cast<int>(options.labels.size())) &&
+          selected_index >= 0) {
+        widget.enum_val = options.values[static_cast<size_t>(selected_index)];
       }
     } else {
-      int edit = w.intval;
-      if (forced)
-        edit = f.force_when->value;
-      else if (cond_inactive)
-        edit = -1;
-      if (ImGui::InputInt(("##b" + std::to_string(i)).c_str(), &edit)) w.intval = edit;
+      int edited_value = widget.intval;
+      if (forced) {
+        edited_value = field.force_when->value;
+      } else if (conditional_inactive) {
+        edited_value = -1;
+      }
+      if (ImGui::InputInt("##new", &edited_value, 1, 100)) {
+        widget.intval = edited_value;
+      }
     }
     ImGui::EndDisabled();
-    if (f.hint) {
-      ImGui::TextDisabled("%s", f.hint->c_str());
-    }
+    ImGui::PopID();
   };
 
-  // 武器名字/武器别名:2 列,各占半行。
-  if (head_n > 0) {
-    if (ImGui::BeginTable("basichead", 2)) {
-      render_field(0);
-      render_field(1);
-      ImGui::EndTable();
+  const float available_height = ImGui::GetContentRegionAvail().y;
+  const float desired_height =
+      ImGui::GetFrameHeightWithSpacing() * static_cast<float>(fields.size() + 1);
+  const float table_height = (std::min)(desired_height, (std::max)(1.0f, available_height * 0.5f));
+  const ImGuiTableFlags table_flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable |
+                                      ImGuiTableFlags_SizingStretchProp;
+  if (ImGui::BeginTable("item_basic_fields", 3, table_flags, ImVec2(-FLT_MIN, table_height))) {
+    ImGui::TableSetupColumn("属性", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 13);
+    ImGui::TableSetupColumn("当前属性值", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("目标属性值", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableHeadersRow();
+    ImGui::PushID(std::to_string(app.item().edit_revision).c_str());
+    for (size_t field_index = 0; field_index < fields.size(); ++field_index) {
+      if (pair_durability && field_index == maximum_durability_index) {
+        continue;
+      }
+      const auto& field = fields[field_index];
+      const bool paired = pair_durability && field_index == durability_index;
+      ImGui::PushID(static_cast<int>(field_index));
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      const std::string label =
+          paired ? "耐久度（当前 / 上限）" : field.label + (field.readonly ? "（只读）" : "");
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextUnformatted(label.c_str());
+      if (field.hint && ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", field.hint->c_str());
+      } else if (paired && fields[maximum_durability_index].hint && ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", fields[maximum_durability_index].hint->c_str());
+      }
+
+      ImGui::TableSetColumnIndex(1);
+      ImGui::AlignTextToFramePadding();
+      std::string displayed_value = current_value(field_index);
+      if (paired) {
+        displayed_value += " / " + current_value(maximum_durability_index);
+      }
+      ImGui::TextUnformatted(displayed_value.c_str());
+
+      ImGui::TableSetColumnIndex(2);
+      if (paired) {
+        const float input_width = (ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize("/").x -
+                                   ImGui::GetStyle().ItemSpacing.x * 2) *
+                                  0.5f;
+        const float minimum_input_width =
+            ImGui::CalcTextSize("000000").x + ImGui::GetStyle().FramePadding.x * 2 +
+            (ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x) * 2;
+        const bool inline_pair = input_width >= minimum_input_width;
+        render_target(field_index, inline_pair ? input_width : -FLT_MIN);
+        if (inline_pair) {
+          ImGui::SameLine();
+          ImGui::TextUnformatted("/");
+          ImGui::SameLine();
+        }
+        render_target(maximum_durability_index, inline_pair ? input_width : -FLT_MIN);
+      } else {
+        render_target(field_index, -FLT_MIN);
+      }
+      ImGui::PopID();
     }
-  }
-  // 其余属性:3 列一行(窄窗口退化为 2/1 列)。
-  if (app.cfg().basic_fields.size() > head_n) {
-    if (ImGui::BeginTable("basicrest", cols)) {
-      for (size_t i = head_n; i < app.cfg().basic_fields.size(); ++i) render_field(i);
-      ImGui::EndTable();
-    }
+    ImGui::PopID();
+    ImGui::EndTable();
   }
 }
 
-void render_attr_table(App& app, float height) {
-  // 按钮行
+// 词条操作按钮行: 由道具页放在固定属性表与词条表之间。
+void render_attr_buttons(App& app) {
   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8, 4));
-  if (app.item().item_read_pending) ImGui::BeginDisabled();
-  if (ImGui::Button(app.item().item_read_pending ? "捕获中…" : "读取属性")) on_read(app);
-  if (app.item().item_read_pending) ImGui::EndDisabled();
+  if (ImGui::Button("读取属性")) on_read(app);
+  if (ImGui::IsItemHovered()) {
+    ImGui::SetTooltip(
+        "初始化后, 先在游戏中拿起物品并保持在光标上, 再切出点击读取。\n"
+        "读取不清空已捕获的物品, 不需要倒计时或再次拿起。");
+  }
   ImGui::SameLine();
   if (ImGui::Button("从模板读取")) on_load_tpl(app);
   ImGui::SameLine();
+  ImGui::BeginDisabled(!app.item().loaded_target);
   if (ImGui::Button("保存属性")) on_save(app);
+  ImGui::EndDisabled();
   ImGui::SameLine();
   if (ImGui::Button("另存为")) on_save_as(app);
   ImGui::SameLine();
   if (ImGui::Button("添加")) {
+    ++app.item().edit_revision;
+    app.item().attr_source_indices.resize(app.item().attrs.size());
     app.item().attrs.push_back(ItemProperty());
     app.item().attr_sel.push_back(false);
+    app.item().attr_source_indices.push_back(std::nullopt);
   }
   ImGui::SameLine();
   if (ImGui::Button("删除")) {
+    app.item().attr_source_indices.resize(app.item().attrs.size());
     for (int r = static_cast<int>(app.item().attrs.size()) - 1; r >= 0; --r) {
       if (r < static_cast<int>(app.item().attr_sel.size()) &&
           app.item().attr_sel[static_cast<size_t>(r)]) {
         app.item().attrs.erase(app.item().attrs.begin() + r);
+        ++app.item().edit_revision;
         app.item().attr_sel.erase(app.item().attr_sel.begin() + r);
+        app.item().attr_source_indices.erase(app.item().attr_source_indices.begin() + r);
       }
     }
   }
   ImGui::SameLine();
   if (ImGui::Button("清空")) {
+    ++app.item().edit_revision;
     app.item().attrs.clear();
     app.item().attr_sel.clear();
+    app.item().attr_source_indices.clear();
   }
   ImGui::SameLine();
   if (ImGui::Button("重置节点池")) {
     if (!app.modder().mem().is_open()) {
       app.set_status("请先点击\"初始化\"。");
     } else if (app.modder().reset_pool()) {
-      app.set_status("节点池已清零,全部槽位恢复可用。");
+      app.set_status("已启用空闲节点池, 已写入物品的词条保留。");
     } else {
       app.set_status("重置节点池失败(池不存在或清零失败)。");
     }
   }
   if (ImGui::IsItemHovered()) {
     ImGui::SetTooltip(
-        "把新增词条用的节点池整体清零回收。\n"
-        "在游戏里丢弃过带新词条的武器、或读档之后,\n"
-        "旧链表已作废但池槽不清零会一直占着,点此全部回收。\n"
-        "注意:若还有存活武器的词条挂在池内,清零会废掉那些词条。");
+        "为新增词条启用空闲节点池。\n"
+        "已被物品引用的旧节点保留, 不会清零或被其他物品复用。\n"
+        "旧池内存随游戏进程退出释放。");
   }
   ImGui::SameLine();
   if (ImGui::Button("复制上一件物品")) on_copy_prev_item(app);
@@ -152,73 +231,40 @@ void render_attr_table(App& app, float height) {
   ImGui::PopStyleVar();
   ImGui::SameLine();
   ImGui::Text("属性数：%d", static_cast<int>(app.item().attrs.size()));
+  ImGui::TextDisabled("当前属性值保留读取快照,保存只刷新目标值;再次读取可更新快照。");
+  ImGui::TextDisabled("新增、模板或复制词条在再次读取前显示为新增词条;内存写入后仍待游戏刷新。");
+}
 
-  ImGui::Separator();
-
+void render_attr_table(App& app, float height) {
   static const std::vector<std::string>& name_items = ItemData::attr_display_list_ref();
   static std::vector<const char*> name_items_c;
   if (name_items_c.empty())
     for (const auto& s : name_items) name_items_c.push_back(s.c_str());
-  std::vector<const char*> percent_items_c;
-  for (const auto& kv : ItemData::percent_names()) percent_items_c.push_back(kv.second.c_str());
-  // 属性颜色下拉:颜色字段 + node_flag@0x10(隐藏/激活) 合成 6 项。
-  // 颜色:0白 1蓝 2浅蓝 3金 4不显示;浅蓝按 active 拆「激活/未激活」两项。
-  static const char* kColorStateItems[] = {
-      "白色", "蓝色(K)", "浅蓝色激活(C)", "浅蓝色未激活(H)", "金色(Z)", "不显示",
-  };
-  auto color_to_idx = [](uint32_t c, uint32_t act) -> int {
-    switch (c) {
-      case 0:
-        return 0;
-      case 1:
-        return 1;
-      case 2:
-        return act ? 2 : 3;
-      case 3:
-        return 4;
-      default:
-        return 5;  // 4 及未知 -> 不显示
+  static const std::vector<const char*> percent_items_c = [] {
+    const auto& names = ItemData::percent_names();
+    std::vector<const char*> labels;
+    labels.reserve(names.size());
+    for (const auto& entry : names) {
+      labels.push_back(entry.second.c_str());
     }
-  };
-  auto color_from_idx = [](int idx, uint32_t& c, uint32_t& act) {
-    switch (idx) {
-      case 0:
-        c = 0;
-        act = 1;
-        break;
-      case 1:
-        c = 1;
-        act = 1;
-        break;
-      case 2:
-        c = 2;
-        act = 1;
-        break;  // 浅蓝激活
-      case 3:
-        c = 2;
-        act = 0;
-        break;  // 浅蓝未激活(隐藏)
-      case 4:
-        c = 3;
-        act = 1;
-        break;
-      default:
-        c = 4;
-        act = 1;
-        break;
-    }
-  };
+    return labels;
+  }();
+  // 属性颜色下拉: 颜色字段 + node_flag@0x10(隐藏/激活) 合成 6 项,
+  // 文案与转换集中在 UiAffixColor, 与 GAM/USE 道具页同源。
 
   ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                           ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY |
                           ImGuiTableFlags_NoHostExtendY;
-  if (ImGui::BeginTable("attrs", 5, flags, ImVec2(0.0f, height))) {
+  if (ImGui::BeginTable("attrs", 6, flags, ImVec2(0.0f, height))) {
     ImGui::TableSetupColumn("选择", ImGuiTableColumnFlags_WidthFixed, 48.0f);
     ImGui::TableSetupColumn("属性名", ImGuiTableColumnFlags_WidthFixed, 220.0f);
     ImGui::TableSetupColumn("属性颜色", ImGuiTableColumnFlags_WidthFixed, 178.0f);
     ImGui::TableSetupColumn("类型", ImGuiTableColumnFlags_WidthFixed, 90.0f);
-    ImGui::TableSetupColumn("属性值", ImGuiTableColumnFlags_WidthStretch, 0.0f);
+    ImGui::TableSetupColumn("当前属性值", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableSetupColumn("目标属性值", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+    ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableHeadersRow();
+    ImGui::PushID(std::to_string(app.item().edit_revision).c_str());
 
     for (int r = 0; r < static_cast<int>(app.item().attrs.size()); ++r) {
       ItemProperty& p = app.item().attrs[static_cast<size_t>(r)];
@@ -231,6 +277,11 @@ void render_attr_table(App& app, float height) {
       }
       if (ImGui::TableSetColumnIndex(1)) {
         int cur = index_of(app.item().attr_ids, p.attr_id);
+        if (cur < 0) {
+          // 药品等词条 id 不在装备属性表里: 直接显示编号(和已知名字), 不让下拉框空着。
+          const std::string display = ItemData::attr_display(static_cast<uint32_t>(p.attr_id));
+          ImGui::TextDisabled("%s", display.c_str());
+        }
         ImGui::SetNextItemWidth(-FLT_MIN);
         if (ImGui::Combo("##name", &cur, name_items_c.data(),
                          static_cast<int>(name_items_c.size()))) {
@@ -238,10 +289,10 @@ void render_attr_table(App& app, float height) {
         }
       }
       if (ImGui::TableSetColumnIndex(2)) {
-        int cur = color_to_idx(p.color, p.active);
+        int cur = AffixColor::index_of(p.color, p.active);
         ImGui::SetNextItemWidth(-FLT_MIN);
-        if (ImGui::Combo("##color", &cur, kColorStateItems, 6)) {
-          color_from_idx(cur, p.color, p.active);
+        if (ImGui::Combo("##color", &cur, AffixColor::labels(), AffixColor::label_count())) {
+          AffixColor::value_of(cur, &p.color, &p.active);
         }
       }
       if (ImGui::TableSetColumnIndex(3)) {
@@ -253,11 +304,25 @@ void render_attr_table(App& app, float height) {
         }
       }
       if (ImGui::TableSetColumnIndex(4)) {
+        const size_t row_index = static_cast<size_t>(r);
+        const auto source_index = row_index < app.item().attr_source_indices.size()
+                                      ? app.item().attr_source_indices[row_index]
+                                      : std::nullopt;
+        ImGui::AlignTextToFramePadding();
+        if (app.item().has_current_snapshot && source_index &&
+            *source_index < app.item().current_attrs.size()) {
+          ImGui::Text("%.6g", app.item().current_attrs[*source_index].value);
+        } else {
+          ImGui::TextDisabled("新增词条");
+        }
+      }
+      if (ImGui::TableSetColumnIndex(5)) {
         ImGui::SetNextItemWidth(-FLT_MIN);
-        ImGui::InputFloat("##val", &p.value, 0.0f, 0.0f, "%.6g");
+        ImGui::InputFloat("##val", &p.value, 1.0f, 100.0f, "%.6g");
       }
       ImGui::PopID();
     }
+    ImGui::PopID();
     ImGui::EndTable();
   }
 }
